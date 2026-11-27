@@ -6,7 +6,7 @@ import {
   Lasso,
   Wand2,
   PenTool,
-  Move,
+  Scaling,
   Hand,
   Eye,
   EyeOff,
@@ -26,6 +26,7 @@ import {
   RotateCcw,
   Image as ImageIcon,
   Loader2,
+  Pencil,
 } from 'lucide-react';
 import {
   BlendMode,
@@ -69,8 +70,8 @@ interface LeftPanelProps {
   sampledColorHex: string | null;
   onReapplyColorRange: () => void;
 
-  // Local In-Browser AI Refine Mask (MediaPipe)
-  onRefineMaskWithAI: () => void;
+  // Local In-Browser AI Isolate Object in Preselection
+  onIsolateObject: () => void;
   aiRefining: boolean;
   aiStatus: { type: 'ok' | 'error'; text: string } | null;
 
@@ -93,8 +94,8 @@ interface LeftPanelProps {
   onCopyMask: () => void;
   onPasteMask: () => void;
   hasCopiedMask: boolean;
-  onUndoMask: () => void;
-  canUndoMask: boolean;
+  onUndo: () => void;
+  canUndo: boolean;
 }
 
 const BLEND_MODES: Array<{ value: BlendMode; label: string }> = [
@@ -147,7 +148,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   setColorRangeMode,
   sampledColorHex,
   onReapplyColorRange,
-  onRefineMaskWithAI,
+  onIsolateObject,
   aiRefining,
   aiStatus,
   basePhotoName,
@@ -167,11 +168,13 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   onCopyMask,
   onPasteMask,
   hasCopiedMask,
-  onUndoMask,
-  canUndoMask,
+  onUndo,
+  canUndo,
 }) => {
   const [toneAutoOpen, setToneAutoOpen] = useState(false);
   const [transformOpen, setTransformOpen] = useState(false);
+  const [editingLayerId, setEditingLayerId] = useState<string | null>(null);
+  const [editingNameDraft, setEditingNameDraft] = useState('');
 
   const activeLayer = activeLayerId ? layers.find((l) => l.id === activeLayerId) : undefined;
 
@@ -182,7 +185,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
     { id: 'lasso', label: 'Lasso', key: 'L', icon: <Lasso size={13} /> },
     { id: 'wand', label: 'Color', key: 'W', icon: <Wand2 size={13} /> },
     { id: 'pen', label: 'Pen', key: 'P', icon: <PenTool size={13} /> },
-    { id: 'move', label: 'Move', key: 'V', icon: <Move size={13} /> },
+    { id: 'transform', label: 'Transform', key: 'V', icon: <Scaling size={13} /> },
     { id: 'pan', label: 'Pan', key: 'H', icon: <Hand size={13} /> },
   ];
 
@@ -197,19 +200,29 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
     (Math.abs(activeLayer.transform.offsetX) > 0.001 ||
       Math.abs(activeLayer.transform.offsetY) > 0.001 ||
       Math.abs(activeLayer.transform.scale - 1) > 0.005 ||
-      Math.abs(activeLayer.transform.rotation) > 0.5);
+      Math.abs(activeLayer.transform.rotation) > 0.5 ||
+      Math.abs((activeLayer.transform.pivotX ?? 0.5) - 0.5) > 0.005 ||
+      Math.abs((activeLayer.transform.pivotY ?? 0.5) - 0.5) > 0.005);
+
+  const commitLayerRename = (id: string) => {
+    const trimmed = editingNameDraft.trim();
+    if (trimmed) {
+      onUpdateLayer(id, { name: trimmed });
+    }
+    setEditingLayerId(null);
+  };
 
   return (
     <aside className="side-panel">
-      {/* Selection, Mask & Pen Tools */}
+      {/* Selection, Mask, Pen & Transform Tools */}
       <div className="panel-section">
         <div className="section-header">
           <span className="section-title">Tools &amp; Mask</span>
           <button
             className="btn xs"
-            onClick={onUndoMask}
-            disabled={!canUndoMask}
-            title="Undo Mask Stroke (Ctrl+Z)"
+            onClick={onUndo}
+            disabled={!canUndo}
+            title="Undo Mask or Pen Stroke (Ctrl+Z)"
           >
             <Undo2 size={12} /> Undo
           </button>
@@ -228,6 +241,12 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
             </button>
           ))}
         </div>
+
+        {tool === 'transform' && (
+          <div className="help-box" style={{ marginBottom: 10 }}>
+            <strong>Transform Tool:</strong> Drag image to move, drag <strong>corner nodes</strong> to scale, drag the <strong>top handle</strong> to rotate, or drag the amber <strong>⊕ pivot</strong> anywhere to change the rotation center.
+          </div>
+        )}
 
         {/* Color Pen Options */}
         {tool === 'pen' && (
@@ -533,16 +552,16 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
               </button>
             </div>
 
-            {/* Loose Lasso / Brush -> Refine Selection Locally in Browser (100% Free, No API Key) */}
+            {/* Pre-select loosely with Lasso / Shape / Brush -> Isolate Object strictly inside preselection */}
             <div className="ai-refine-row">
               <button
                 className="btn ai-btn"
-                onClick={onRefineMaskWithAI}
+                onClick={onIsolateObject}
                 disabled={aiRefining}
-                title="Loosely circle an object with Lasso/Brush, then click to snap the mask onto the object locally in your browser"
+                title="Pre-select a specific region loosely with Lasso, Shape, or Brush (e.g. a shirt, glasses, or letters), then click to isolate just that object inside your selection"
               >
                 {aiRefining ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                {aiRefining ? 'Refining Locally...' : 'Refine Selection with AI'}
+                {aiRefining ? 'Isolating Part...' : 'Isolate Object in Selection'}
               </button>
             </div>
 
@@ -552,7 +571,6 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
               </div>
             )}
 
-            {/* Collapsible Auto-Select by Tone */}
             <div style={{ marginTop: 10 }}>
               <button
                 className="collapse-toggle"
@@ -593,7 +611,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
             >
               <ImagePlus size={12} /> Add Image
             </button>
-            <button className="btn xs active" onClick={onAddLayer} title="Add masked shader effect layer">
+            <button className="btn xs active" onClick={onAddLayer} title="Add empty effect layer">
               <Plus size={12} /> FX
             </button>
           </div>
@@ -603,6 +621,8 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
           {[...layers].reverse().map((layer, revIdx) => {
             const actualIdx = layers.length - 1 - revIdx;
             const isActive = layer.id === activeLayerId;
+            const isEditing = editingLayerId === layer.id;
+
             return (
               <div
                 key={layer.id}
@@ -621,7 +641,33 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                 </button>
 
                 <div className="layer-info">
-                  <div className="layer-name">{layer.name}</div>
+                  {isEditing ? (
+                    <input
+                      type="text"
+                      className="layer-name-input"
+                      value={editingNameDraft}
+                      autoFocus
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setEditingNameDraft(e.target.value)}
+                      onBlur={() => commitLayerRename(layer.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitLayerRename(layer.id);
+                        else if (e.key === 'Escape') setEditingLayerId(null);
+                      }}
+                    />
+                  ) : (
+                    <div
+                      className="layer-name"
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setEditingLayerId(layer.id);
+                        setEditingNameDraft(layer.name);
+                      }}
+                      title="Double-click to rename layer"
+                    >
+                      {layer.name}
+                    </div>
+                  )}
                   <div className="layer-meta">
                     <span className={`layer-kind-pill ${layer.kind}`}>
                       {layer.kind === 'paint' ? 'PEN' : layer.kind === 'image' ? 'IMG' : 'FX'}
@@ -632,6 +678,17 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                 </div>
 
                 <div className="layer-actions">
+                  <button
+                    className="icon-btn-tiny"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEditingLayerId(layer.id);
+                      setEditingNameDraft(layer.name);
+                    }}
+                    title="Rename layer"
+                  >
+                    <Pencil size={11} />
+                  </button>
                   <button
                     className="icon-btn-tiny"
                     disabled={actualIdx === layers.length - 1}
@@ -769,35 +826,38 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
 
             {/* Collapsible Layer Transform */}
             <div className="transform-box">
-              <div className="section-header" style={{ marginBottom: transformOpen || tool === 'move' ? 7 : 0 }}>
+              <div
+                className="section-header"
+                style={{ marginBottom: transformOpen || tool === 'transform' ? 7 : 0 }}
+              >
                 <button
                   className="collapse-toggle"
                   style={{ fontSize: 9.5 }}
                   onClick={() => setTransformOpen((v) => !v)}
                 >
-                  {transformOpen || tool === 'move' ? (
+                  {transformOpen || tool === 'transform' ? (
                     <ChevronDown size={11} />
                   ) : (
                     <ChevronRight size={11} />
                   )}
-                  <Move size={10} /> Layer Transform
+                  <Scaling size={10} /> Layer Transform
                   {hasTransform && <span className="active-dot" />}
                 </button>
-                {(transformOpen || tool === 'move' || hasTransform) && (
+                {(transformOpen || tool === 'transform' || hasTransform) && (
                   <button
                     className="btn xs"
                     style={{ height: 20, padding: '0 5px' }}
                     onClick={() =>
                       onUpdateLayerTransform(activeLayer.id, { ...DEFAULT_TRANSFORM })
                     }
-                    title="Reset layer position, scale, and rotation"
+                    title="Reset position, scale, rotation, and pivot"
                   >
                     <RotateCcw size={10} /> Reset
                   </button>
                 )}
               </div>
 
-              {(transformOpen || tool === 'move') && (
+              {(transformOpen || tool === 'transform') && (
                 <>
                   <div className="control-row">
                     <div className="control-label">
@@ -875,6 +935,16 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                         })
                       }
                     />
+                  </div>
+
+                  <div className="control-row">
+                    <div className="control-label">
+                      <span>Pivot Point</span>
+                      <span className="control-val">
+                        {Math.round((activeLayer.transform.pivotX ?? 0.5) * 100)}%,{' '}
+                        {Math.round((activeLayer.transform.pivotY ?? 0.5) * 100)}%
+                      </span>
+                    </div>
                   </div>
                 </>
               )}

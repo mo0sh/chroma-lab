@@ -56,7 +56,7 @@ import {
   saveProjectRecord,
   sourceToDataUrl,
 } from './storage/projectStore';
-import { refineMaskInBrowser } from './engine/aiRefine';
+import { isolateObjectInPreselection } from './engine/aiRefine';
 import { CanvasStage } from './components/CanvasStage';
 import { LeftPanel } from './components/LeftPanel';
 import { RightPanel } from './components/RightPanel';
@@ -225,6 +225,7 @@ export const App: React.FC = () => {
   const paintCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const activePenLayerIdRef = useRef<string | null>(null);
   const maskUndoRef = useRef<Map<string, ImageData[]>>(new Map());
+  const paintUndoRef = useRef<Map<string, ImageData[]>>(new Map());
   const copiedMaskRef = useRef<HTMLCanvasElement | null>(null);
   const imageLayerUploadInputRef = useRef<HTMLInputElement>(null);
 
@@ -407,40 +408,88 @@ export const App: React.FC = () => {
     return () => cancelAnimationFrame(rafId);
   }, [renderFrame, viewMode, showMaskOutline, activeLayer?.maskEnabled, activeLayer?.invertMask, activeMaskEmpty]);
 
+  const computeUndoDepth = useCallback((layerId: string | null) => {
+    if (!layerId) return 0;
+    const mLen = maskUndoRef.current.get(layerId)?.length ?? 0;
+    const pLen = paintUndoRef.current.get(layerId)?.length ?? 0;
+    return mLen + pLen;
+  }, []);
+
   useEffect(() => {
-    const stack = activeLayerId ? maskUndoRef.current.get(activeLayerId) : undefined;
-    setUndoDepth(stack ? stack.length : 0);
+    setUndoDepth(computeUndoDepth(activeLayerId));
     if (activeLayerId) {
       const mc = maskCanvasesRef.current.get(activeLayerId);
       setActiveMaskEmpty(mc ? isMaskCanvasEmpty(mc) : true);
     } else {
       setActiveMaskEmpty(false);
     }
-  }, [activeLayerId]);
+  }, [activeLayerId, computeUndoDepth]);
 
-  const pushMaskUndo = useCallback((layerId: string) => {
-    const mc = maskCanvasesRef.current.get(layerId);
-    if (!mc) return;
-    const ctx = mc.getContext('2d')!;
-    const snap = ctx.getImageData(0, 0, mc.width, mc.height);
-    const stack = maskUndoRef.current.get(layerId) ?? [];
-    stack.push(snap);
-    if (stack.length > 20) stack.shift();
-    maskUndoRef.current.set(layerId, stack);
-    setUndoDepth(stack.length);
-  }, []);
+  const pushMaskUndo = useCallback(
+    (layerId: string) => {
+      const mc = maskCanvasesRef.current.get(layerId);
+      if (!mc) return;
+      const ctx = mc.getContext('2d')!;
+      const snap = ctx.getImageData(0, 0, mc.width, mc.height);
+      const stack = maskUndoRef.current.get(layerId) ?? [];
+      stack.push(snap);
+      if (stack.length > 20) stack.shift();
+      maskUndoRef.current.set(layerId, stack);
+      setUndoDepth(computeUndoDepth(layerId));
+    },
+    [computeUndoDepth]
+  );
 
-  const handleUndoMask = useCallback(() => {
+  const pushPaintUndo = useCallback(
+    (layerId: string) => {
+      const pc = paintCanvasesRef.current.get(layerId);
+      if (!pc) return;
+      const ctx = pc.getContext('2d')!;
+      const snap = ctx.getImageData(0, 0, pc.width, pc.height);
+      const stack = paintUndoRef.current.get(layerId) ?? [];
+      stack.push(snap);
+      if (stack.length > 25) stack.shift();
+      paintUndoRef.current.set(layerId, stack);
+      setUndoDepth(computeUndoDepth(layerId));
+    },
+    [computeUndoDepth]
+  );
+
+  const handleUndo = useCallback(() => {
     if (!activeLayerId) return;
-    const stack = maskUndoRef.current.get(activeLayerId);
+    const pStack = paintUndoRef.current.get(activeLayerId);
+    const pc = paintCanvasesRef.current.get(activeLayerId);
+    const mStack = maskUndoRef.current.get(activeLayerId);
     const mc = maskCanvasesRef.current.get(activeLayerId);
-    if (!stack || stack.length === 0 || !mc) return;
-    const prev = stack.pop()!;
-    mc.getContext('2d')!.putImageData(prev, 0, 0);
-    setUndoDepth(stack.length);
-    engineRef.current?.uploadMask(activeLayerId, mc);
-    renderFrame(false);
-  }, [activeLayerId, renderFrame]);
+
+    // On a paint layer (or while using Pen tool), undo Pen drawing first if paint history exists
+    if ((tool === 'pen' || activeLayer?.kind === 'paint') && pStack && pStack.length > 0 && pc) {
+      const prev = pStack.pop()!;
+      pc.getContext('2d')!.putImageData(prev, 0, 0);
+      setUndoDepth(computeUndoDepth(activeLayerId));
+      engineRef.current?.uploadImage(activeLayerId, pc);
+      renderFrame(false);
+      return;
+    }
+
+    if (mStack && mStack.length > 0 && mc) {
+      const prev = mStack.pop()!;
+      mc.getContext('2d')!.putImageData(prev, 0, 0);
+      setUndoDepth(computeUndoDepth(activeLayerId));
+      engineRef.current?.uploadMask(activeLayerId, mc);
+      setActiveMaskEmpty(isMaskCanvasEmpty(mc));
+      renderFrame(false);
+      return;
+    }
+
+    if (pStack && pStack.length > 0 && pc) {
+      const prev = pStack.pop()!;
+      pc.getContext('2d')!.putImageData(prev, 0, 0);
+      setUndoDepth(computeUndoDepth(activeLayerId));
+      engineRef.current?.uploadImage(activeLayerId, pc);
+      renderFrame(false);
+    }
+  }, [activeLayerId, activeLayer?.kind, tool, computeUndoDepth, renderFrame]);
 
   const syncMaskToGpu = useCallback(
     (layerId: string) => {
@@ -532,6 +581,7 @@ export const App: React.FC = () => {
 
       activePenLayerIdRef.current = targetId;
       const pc = ensurePaintCanvas(targetId, baseImage.width, baseImage.height);
+      pushPaintUndo(targetId);
       paintColorPenDab(pc, pt.x, pt.y, penSize, penColor, penOpacity, penHardness, penErase);
       engineRef.current?.uploadImage(targetId, pc);
       renderFrame(false);
@@ -541,6 +591,7 @@ export const App: React.FC = () => {
       baseImage.width,
       baseImage.height,
       ensurePaintCanvas,
+      pushPaintUndo,
       penSize,
       penColor,
       penOpacity,
@@ -578,10 +629,11 @@ export const App: React.FC = () => {
     if (!activeLayer || activeLayer.kind !== 'paint') return;
     const pc = paintCanvasesRef.current.get(activeLayer.id);
     if (!pc) return;
+    pushPaintUndo(activeLayer.id);
     clearPaintCanvas(pc);
     engineRef.current?.uploadImage(activeLayer.id, pc);
     renderFrame(false);
-  }, [activeLayer, renderFrame]);
+  }, [activeLayer, pushPaintUndo, renderFrame]);
 
   // Shape / Lasso completion
   const handleShapeComplete = useCallback(
@@ -664,27 +716,6 @@ export const App: React.FC = () => {
     syncMaskToGpu,
   ]);
 
-  const handleLayerMoveDelta = useCallback(
-    (dxNorm: number, dyNorm: number) => {
-      if (!activeLayerId) return;
-      setLayers((prev) =>
-        prev.map((l) =>
-          l.id === activeLayerId
-            ? {
-                ...l,
-                transform: {
-                  ...l.transform,
-                  offsetX: Math.max(-1.5, Math.min(1.5, l.transform.offsetX + dxNorm)),
-                  offsetY: Math.max(-1.5, Math.min(1.5, l.transform.offsetY + dyNorm)),
-                },
-              }
-            : l
-        )
-      );
-    },
-    [activeLayerId]
-  );
-
   // Mask quick operations + Copy / Paste Mask
   const handleMaskFill = useCallback(
     (val: 'white' | 'black') => {
@@ -737,48 +768,50 @@ export const App: React.FC = () => {
     syncMaskToGpu(activeLayer.id);
   }, [activeLayer, baseImage.width, baseImage.height, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]);
 
-  const handleRefineMaskWithAI = useCallback(async () => {
+  const handleIsolateObject = useCallback(async () => {
     if (!activeLayer) return;
     const mc = ensureMaskCanvas(activeLayer.id, baseImage.width, baseImage.height);
     setAiRefining(true);
     setAiStatus(null);
     try {
       pushMaskUndo(activeLayer.id);
-      await refineMaskInBrowser(baseImage.source, mc);
+      await isolateObjectInPreselection(baseImage.source, mc);
       setLayers((prev) =>
         prev.map((l) => (l.id === activeLayer.id ? { ...l, maskEnabled: true } : l))
       );
       syncMaskToGpu(activeLayer.id);
-      setAiStatus({ type: 'ok', text: 'Mask refined locally in browser! (Ctrl+Z to undo)' });
+      setAiStatus({
+        type: 'ok',
+        text: 'Object isolated inside your selection! (Ctrl+Z to undo)',
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Local AI refinement failed.';
+      const msg = err instanceof Error ? err.message : 'Object isolation failed.';
       setAiStatus({ type: 'error', text: msg });
     } finally {
       setAiRefining(false);
     }
   }, [activeLayer, baseImage, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]);
 
-  // Layer management
+  // Layer management (creates a clean, empty FX layer with no random effects)
   const handleAddLayer = useCallback(() => {
     const id = `layer-${nextLayerUid++}`;
-    const preset = PRESETS[(nextLayerUid - 1) % PRESETS.length];
     const mc = createMaskCanvas(baseImage.width, baseImage.height, false);
     maskCanvasesRef.current.set(id, mc);
     engineRef.current?.uploadMask(id, mc);
 
     const newLayer: EffectLayer = {
       id,
-      name: `${preset.name} ${nextLayerUid - 1}`,
+      name: `FX Layer ${nextLayerUid - 1}`,
       kind: 'effect',
       visible: true,
       opacity: 1,
-      blendMode: preset.blendMode,
-      maskEnabled: false, // Start applied to whole image so FX adjustments are immediately visible; painting/selecting enables mask automatically
+      blendMode: 'normal',
+      maskEnabled: false,
       invertMask: false,
       maskFeather: 4,
       sourceImageId: null,
       transform: { ...DEFAULT_TRANSFORM },
-      effects: mergePresetEffects(preset.effects),
+      effects: { ...DEFAULT_EFFECTS },
     };
     setLayers((prev) => [...prev, newLayer]);
     setActiveLayerId(id);
@@ -811,7 +844,7 @@ export const App: React.FC = () => {
       };
       setLayers((prev) => [...prev, imgLayer]);
       setActiveLayerId(newLayerId);
-      setTool('move');
+      setTool('transform');
     },
     [baseImage.width, baseImage.height]
   );
@@ -856,6 +889,7 @@ export const App: React.FC = () => {
       maskCanvasesRef.current.delete(id);
       paintCanvasesRef.current.delete(id);
       maskUndoRef.current.delete(id);
+      paintUndoRef.current.delete(id);
       engineRef.current?.deleteMask(id);
       engineRef.current?.deleteImage(id);
       setLayers((prev) => {
@@ -1027,6 +1061,7 @@ export const App: React.FC = () => {
     maskCanvasesRef.current.clear();
     paintCanvasesRef.current.clear();
     maskUndoRef.current.clear();
+    paintUndoRef.current.clear();
     setUndoDepth(0);
     setSampledColor(null);
   };
@@ -1120,8 +1155,13 @@ export const App: React.FC = () => {
     setBaseImage(loadedBase);
     setLayerAssets(loadedAssets);
     setBaseTone({ ...DEFAULT_BASE_TONE, ...record.baseTone });
-    setLayers(record.layers);
-    setActiveLayerId(record.layers.length > 0 ? record.layers[record.layers.length - 1].id : null);
+    const migratedLayers = record.layers.map((l) => ({
+      ...l,
+      transform: { ...DEFAULT_TRANSFORM, ...l.transform },
+      effects: { ...DEFAULT_EFFECTS, ...l.effects },
+    }));
+    setLayers(migratedLayers);
+    setActiveLayerId(migratedLayers.length > 0 ? migratedLayers[migratedLayers.length - 1].id : null);
     setViewMode('editor');
   }, []);
 
@@ -1130,6 +1170,38 @@ export const App: React.FC = () => {
     const updated = await listProjects();
     setSavedProjects(updated);
   }, []);
+
+  const handleExportProjectJson = useCallback((record: SavedProjectRecord) => {
+    const blob = new Blob([JSON.stringify(record, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(record.name || 'chromalab-project').replace(/[^a-z0-9_-]/gi, '_')}.chromalab.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, []);
+
+  const handleImportProjectJson = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as SavedProjectRecord;
+        if (!parsed || !parsed.baseImageDataUrl || !Array.isArray(parsed.layers)) return;
+        const imported: SavedProjectRecord = {
+          ...parsed,
+          id: `proj-${Date.now()}`,
+          updatedAt: Date.now(),
+        };
+        await saveProjectRecord(imported);
+        const updatedList = await listProjects();
+        setSavedProjects(updatedList);
+        await handleOpenSavedProject(imported);
+      } catch {
+        // ignore invalid project json
+      }
+    },
+    [handleOpenSavedProject]
+  );
 
   // Full-resolution PNG export
   const handleExportPng = useCallback(() => {
@@ -1156,7 +1228,7 @@ export const App: React.FC = () => {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        handleUndoMask();
+        handleUndo();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -1177,7 +1249,7 @@ export const App: React.FC = () => {
       else if (k === 'l') setTool('lasso');
       else if (k === 'w') setTool('wand');
       else if (k === 'p') setTool('pen');
-      else if (k === 'v') setTool('move');
+      else if (k === 'v') setTool('transform');
       else if (k === 'h') setTool('pan');
       else if (k === 'm') setShowMaskOverlay((v) => !v);
       else if (k === 'g') setShowMaskOutline((v) => !v);
@@ -1199,7 +1271,7 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [viewMode, tool, handleUndoMask, handleMaskInvertPixels, handleSaveProject]);
+  }, [viewMode, tool, handleUndo, handleMaskInvertPixels, handleSaveProject]);
 
   if (viewMode === 'dashboard') {
     return (
@@ -1210,6 +1282,8 @@ export const App: React.FC = () => {
           starterSamples={starterSamples}
           onOpenProject={handleOpenSavedProject}
           onDeleteProject={handleDeleteProject}
+          onExportProjectJson={handleExportProjectJson}
+          onImportProjectJson={handleImportProjectJson}
           onCreateFromFile={handleCreateProjectFromFile}
           onCreateFromSample={handleCreateProjectFromAsset}
           onCloseDashboard={() => setViewMode('editor')}
@@ -1356,7 +1430,7 @@ export const App: React.FC = () => {
           setColorRangeMode={setColorRangeMode}
           sampledColorHex={sampledColor?.hex ?? null}
           onReapplyColorRange={handleReapplyColorRange}
-          onRefineMaskWithAI={handleRefineMaskWithAI}
+          onIsolateObject={handleIsolateObject}
           aiRefining={aiRefining}
           aiStatus={aiStatus}
           basePhotoName={baseImage.name}
@@ -1376,8 +1450,8 @@ export const App: React.FC = () => {
           onCopyMask={handleCopyMask}
           onPasteMask={handlePasteMask}
           hasCopiedMask={hasCopiedMask}
-          onUndoMask={handleUndoMask}
-          canUndoMask={undoDepth > 0}
+          onUndo={handleUndo}
+          canUndo={undoDepth > 0}
         />
 
         <CanvasStage
@@ -1399,6 +1473,18 @@ export const App: React.FC = () => {
           splitX={splitX}
           setSplitX={setSplitX}
           spaceHeld={spaceHeld}
+          activeTransform={activeLayer?.transform ?? null}
+          activeLayerSourceSize={
+            activeLayer?.kind === 'image' && activeLayer.sourceImageId && layerAssets[activeLayer.sourceImageId]
+              ? {
+                  width: layerAssets[activeLayer.sourceImageId].width,
+                  height: layerAssets[activeLayer.sourceImageId].height,
+                }
+              : null
+          }
+          onUpdateTransform={(patch) => {
+            if (activeLayerId) handleUpdateLayerTransform(activeLayerId, patch);
+          }}
           onStrokeStart={handleStrokeStart}
           onStrokeMove={handleStrokeMove}
           onStrokeEnd={() => {}}
@@ -1409,7 +1495,6 @@ export const App: React.FC = () => {
           }}
           onShapeComplete={handleShapeComplete}
           onColorRangePick={handleColorRangePick}
-          onLayerMoveDelta={handleLayerMoveDelta}
           onDropFiles={(files) => {
             if (files[0]) handleAddImageFileAsLayer(files[0]);
           }}

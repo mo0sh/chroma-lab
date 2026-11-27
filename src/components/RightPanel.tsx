@@ -15,9 +15,11 @@ import {
 } from 'lucide-react';
 import {
   BaseToneParams,
+  BlurMode,
   ChannelSource,
   DEFAULT_BASE_TONE,
   DEFAULT_EFFECTS,
+  DitherType,
   EffectLayer,
   EffectParams,
   NoiseMode,
@@ -26,7 +28,7 @@ import {
 } from '../types';
 
 interface RightPanelProps {
-  layer: EffectLayer | undefined; // undefined when Base Photo is selected
+  layer: EffectLayer | undefined;
   baseTone: BaseToneParams;
   onUpdateBaseTone: (patch: Partial<BaseToneParams>) => void;
   presets: Preset[];
@@ -63,11 +65,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onSaveCustomPreset,
   onDeleteCustomPreset,
 }) => {
-  // Collapsible section states (secondary panels collapsed by default to reduce clutter)
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     presets: true,
     rgb: true,
-    pixel: false,
+    shaders: false,
     noise: false,
     map: false,
     tone: false,
@@ -85,7 +86,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     setOpenSections((prev) => ({ ...prev, [key]: true }));
   };
 
-  // Base Photo Tone & Vibrance Inspector when Base Photo is selected
+  // Base Photo Tone & Vibrance Inspector
   if (!layer) {
     return (
       <aside className="side-panel right">
@@ -237,7 +238,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     fx.channelB !== 'B' ||
     fx.rgbShift > 0 ||
     fx.solarize > 0.01;
-  const hasPixelActive = fx.pixelMode !== 'none';
+  const hasShadersActive =
+    fx.pixelMode !== 'none' ||
+    (fx.halation ?? 0) > 0.01 ||
+    (fx.blurMode ?? 'none') !== 'none';
   const hasNoiseActive = (fx.noiseMode ?? 'none') !== 'none' && (fx.noiseAmount ?? 0) > 0.01;
   const hasMapActive = fx.gradientMapAmount > 0.01;
   const hasToneActive =
@@ -267,6 +271,20 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     { id: 'dither', label: 'Dither' },
   ];
 
+  const ditherTypes: Array<{ id: DitherType; label: string }> = [
+    { id: 'bayer', label: 'Bayer' },
+    { id: 'halftone', label: 'Dots' },
+    { id: 'lines', label: 'Lines' },
+    { id: 'noise', label: 'Noise' },
+  ];
+
+  const blurModes: Array<{ id: BlurMode; label: string }> = [
+    { id: 'none', label: 'Off' },
+    { id: 'uniform', label: 'Uniform' },
+    { id: 'linear', label: 'Linear' },
+    { id: 'radial', label: 'Radial' },
+  ];
+
   const noiseModes: Array<{ id: NoiseMode; label: string }> = [
     { id: 'none', label: 'Off' },
     { id: 'film', label: 'Film' },
@@ -274,6 +292,59 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     { id: 'perlin', label: 'Perlin' },
     { id: 'static', label: 'Static' },
   ];
+
+  // Per-module resets
+  const resetRgb = () =>
+    onUpdateEffects({
+      invertR: DEFAULT_EFFECTS.invertR,
+      invertG: DEFAULT_EFFECTS.invertG,
+      invertB: DEFAULT_EFFECTS.invertB,
+      channelR: DEFAULT_EFFECTS.channelR,
+      channelG: DEFAULT_EFFECTS.channelG,
+      channelB: DEFAULT_EFFECTS.channelB,
+      rgbShift: DEFAULT_EFFECTS.rgbShift,
+      rgbShiftAngle: DEFAULT_EFFECTS.rgbShiftAngle,
+      solarize: DEFAULT_EFFECTS.solarize,
+      solarizeThreshold: DEFAULT_EFFECTS.solarizeThreshold,
+    });
+
+  const resetShaders = () =>
+    onUpdateEffects({
+      pixelMode: DEFAULT_EFFECTS.pixelMode,
+      pixelSize: DEFAULT_EFFECTS.pixelSize,
+      ditherType: DEFAULT_EFFECTS.ditherType,
+      ditherStrength: DEFAULT_EFFECTS.ditherStrength,
+      halation: DEFAULT_EFFECTS.halation,
+      blurMode: DEFAULT_EFFECTS.blurMode,
+      blurAmount: DEFAULT_EFFECTS.blurAmount,
+      blurFocus: DEFAULT_EFFECTS.blurFocus,
+    });
+
+  const resetNoise = () =>
+    onUpdateEffects({
+      noiseMode: DEFAULT_EFFECTS.noiseMode,
+      noiseAmount: DEFAULT_EFFECTS.noiseAmount,
+      noiseScale: DEFAULT_EFFECTS.noiseScale,
+    });
+
+  const resetMap = () =>
+    onUpdateEffects({
+      gradientMapAmount: DEFAULT_EFFECTS.gradientMapAmount,
+      colorShadow: DEFAULT_EFFECTS.colorShadow,
+      colorMid: DEFAULT_EFFECTS.colorMid,
+      colorHighlight: DEFAULT_EFFECTS.colorHighlight,
+    });
+
+  const resetTone = () =>
+    onUpdateEffects({
+      exposure: DEFAULT_EFFECTS.exposure,
+      contrast: DEFAULT_EFFECTS.contrast,
+      vibrance: DEFAULT_EFFECTS.vibrance,
+      saturation: DEFAULT_EFFECTS.saturation,
+      hueShift: DEFAULT_EFFECTS.hueShift,
+      posterize: DEFAULT_EFFECTS.posterize,
+      grain: DEFAULT_EFFECTS.grain,
+    });
 
   return (
     <aside className="side-panel right">
@@ -306,9 +377,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             <button
               className="btn xs"
               onClick={() => onUpdateEffects({ ...DEFAULT_EFFECTS })}
-              title="Reset all shader effects on this layer"
+              title="Reset ALL shader modules on this layer"
             >
-              <RotateCcw size={11} />
+              <RotateCcw size={11} /> Reset All
             </button>
           </div>
         </div>
@@ -373,13 +444,20 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             RGB Negative &amp; Channels
             {hasRgbActive && <span className="active-dot" />}
           </button>
-          <button
-            className={`help-btn ${openHelp === 'rgb' ? 'active' : ''}`}
-            onClick={() => toggleHelp('rgb')}
-            title="How RGB Negative & Channels work"
-          >
-            <HelpCircle size={12} />
-          </button>
+          <div className="section-actions">
+            {hasRgbActive && (
+              <button className="module-reset-btn" onClick={resetRgb} title="Reset RGB Negative & Channels">
+                <RotateCcw size={11} />
+              </button>
+            )}
+            <button
+              className={`help-btn ${openHelp === 'rgb' ? 'active' : ''}`}
+              onClick={() => toggleHelp('rgb')}
+              title="How RGB Negative & Channels work"
+            >
+              <HelpCircle size={12} />
+            </button>
+          </div>
         </div>
 
         {openSections.rgb && (
@@ -549,32 +627,46 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         )}
       </div>
 
-      {/* Collapsible Pixelation & Geometry Shader */}
+      {/* Collapsible Shaders & Pixelation (Pixelation, Dither Types, Halation, Blur Gradient) */}
       <div className="panel-section">
-        <div className="section-header" style={{ marginBottom: openSections.pixel ? 10 : 0 }}>
-          <button className="collapse-toggle" onClick={() => toggleSection('pixel')}>
-            {openSections.pixel ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            <Grid size={12} /> Pixelation &amp; Dither
-            {hasPixelActive && <span className="active-dot" />}
+        <div className="section-header" style={{ marginBottom: openSections.shaders ? 10 : 0 }}>
+          <button className="collapse-toggle" onClick={() => toggleSection('shaders')}>
+            {openSections.shaders ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            <Grid size={12} /> Shaders &amp; Pixelation
+            {hasShadersActive && <span className="active-dot" />}
           </button>
-          <button
-            className={`help-btn ${openHelp === 'pixel' ? 'active' : ''}`}
-            onClick={() => toggleHelp('pixel')}
-            title="How Pixelation & Dither modes work"
-          >
-            <HelpCircle size={12} />
-          </button>
+          <div className="section-actions">
+            {hasShadersActive && (
+              <button
+                className="module-reset-btn"
+                onClick={resetShaders}
+                title="Reset Shaders & Pixelation"
+              >
+                <RotateCcw size={11} />
+              </button>
+            )}
+            <button
+              className={`help-btn ${openHelp === 'shaders' ? 'active' : ''}`}
+              onClick={() => toggleHelp('shaders')}
+              title="How Shaders & Pixelation work"
+            >
+              <HelpCircle size={12} />
+            </button>
+          </div>
         </div>
 
-        {openSections.pixel && (
+        {openSections.shaders && (
           <>
-            {openHelp === 'pixel' && (
+            {openHelp === 'shaders' && (
               <div className="help-box">
-                <strong>Pixelation Shaders:</strong> Quantizes the image grid before color processing. Try <strong>Hex</strong> for honeycomb mosaic cells, <strong>Scan</strong> for CRT strips, or <strong>Dither</strong> for ordered 4×4 Bayer halftone patterns.
+                <strong>GPU Shaders:</strong> Combine <strong>Pixelation / Dither</strong> (Bayer, Halftone Dots, Print Lines, or Stipple Noise) with 35mm <strong>Halation Glow</strong> (warm highlight bloom) and <strong>Blur Gradient</strong> (Uniform, Linear tilt-shift, or Radial vignette focus).
               </div>
             )}
 
             <div className="control-row">
+              <div className="control-label">
+                <span>Pixelation / Pattern</span>
+              </div>
               <div className="segmented">
                 {pixelModes.map((pm) => (
                   <button
@@ -606,26 +698,113 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             )}
 
             {fx.pixelMode === 'dither' && (
-              <div className="control-row">
-                <div className="control-label">
-                  <span>Dither Intensity</span>
-                  <span className="control-val">{Math.round(fx.ditherStrength * 100)}%</span>
+              <>
+                <div className="control-row">
+                  <div className="control-label">
+                    <span>Dither Type</span>
+                  </div>
+                  <div className="segmented">
+                    {ditherTypes.map((dt) => (
+                      <button
+                        key={dt.id}
+                        className={(fx.ditherType ?? 'bayer') === dt.id ? 'active' : ''}
+                        onClick={() => onUpdateEffects({ ditherType: dt.id })}
+                      >
+                        {dt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.02}
-                  value={fx.ditherStrength}
-                  onChange={(e) => onUpdateEffects({ ditherStrength: Number(e.target.value) })}
-                />
+
+                <div className="control-row">
+                  <div className="control-label">
+                    <span>Dither Intensity</span>
+                    <span className="control-val">{Math.round(fx.ditherStrength * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={fx.ditherStrength}
+                    onChange={(e) => onUpdateEffects({ ditherStrength: Number(e.target.value) })}
+                  />
+                </div>
+              </>
+            )}
+
+            <div className="control-row" style={{ marginTop: 8 }}>
+              <div className="control-label">
+                <span>35mm Halation Glow</span>
+                <span className="control-val">{Math.round((fx.halation ?? 0) * 100)}%</span>
               </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={fx.halation ?? 0}
+                onChange={(e) => onUpdateEffects({ halation: Number(e.target.value) })}
+              />
+            </div>
+
+            <div className="control-row">
+              <div className="control-label">
+                <span>Blur / Gradient</span>
+              </div>
+              <div className="segmented">
+                {blurModes.map((bm) => (
+                  <button
+                    key={bm.id}
+                    className={(fx.blurMode ?? 'none') === bm.id ? 'active' : ''}
+                    onClick={() => onUpdateEffects({ blurMode: bm.id })}
+                  >
+                    {bm.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {(fx.blurMode ?? 'none') !== 'none' && (
+              <>
+                <div className="control-row">
+                  <div className="control-label">
+                    <span>Blur Strength</span>
+                    <span className="control-val">{Math.round((fx.blurAmount ?? 0.4) * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={fx.blurAmount ?? 0.4}
+                    onChange={(e) => onUpdateEffects({ blurAmount: Number(e.target.value) })}
+                  />
+                </div>
+
+                {(fx.blurMode === 'linear' || fx.blurMode === 'radial') && (
+                  <div className="control-row">
+                    <div className="control-label">
+                      <span>Focus Position</span>
+                      <span className="control-val">{Math.round((fx.blurFocus ?? 0.5) * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={fx.blurFocus ?? 0.5}
+                      onChange={(e) => onUpdateEffects({ blurFocus: Number(e.target.value) })}
+                    />
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
       </div>
 
-      {/* NEW Collapsible Noise & Texture Shader */}
+      {/* Collapsible Noise & Texture Shader */}
       <div className="panel-section">
         <div className="section-header" style={{ marginBottom: openSections.noise ? 10 : 0 }}>
           <button className="collapse-toggle" onClick={() => toggleSection('noise')}>
@@ -633,13 +812,20 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             <Radio size={12} /> Noise &amp; Texture
             {hasNoiseActive && <span className="active-dot" />}
           </button>
-          <button
-            className={`help-btn ${openHelp === 'noise' ? 'active' : ''}`}
-            onClick={() => toggleHelp('noise')}
-            title="How Noise & Texture shader works"
-          >
-            <HelpCircle size={12} />
-          </button>
+          <div className="section-actions">
+            {hasNoiseActive && (
+              <button className="module-reset-btn" onClick={resetNoise} title="Reset Noise & Texture">
+                <RotateCcw size={11} />
+              </button>
+            )}
+            <button
+              className={`help-btn ${openHelp === 'noise' ? 'active' : ''}`}
+              onClick={() => toggleHelp('noise')}
+              title="How Noise & Texture shader works"
+            >
+              <HelpCircle size={12} />
+            </button>
+          </div>
         </div>
 
         {openSections.noise && (
@@ -669,7 +855,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 <div className="control-row">
                   <div className="control-label">
                     <span>Noise Intensity</span>
-                    <span className="control-val">{Math.round((fx.noiseAmount ?? 0.35) * 100)}%</span>
+                    <span className="control-val">
+                      {Math.round((fx.noiseAmount ?? 0.35) * 100)}%
+                    </span>
                   </div>
                   <input
                     type="range"
@@ -709,13 +897,20 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             <Palette size={12} /> Multi-Color Film Map
             {hasMapActive && <span className="active-dot" />}
           </button>
-          <button
-            className={`help-btn ${openHelp === 'map' ? 'active' : ''}`}
-            onClick={() => toggleHelp('map')}
-            title="How Multi-Color Film Map works"
-          >
-            <HelpCircle size={12} />
-          </button>
+          <div className="section-actions">
+            {hasMapActive && (
+              <button className="module-reset-btn" onClick={resetMap} title="Reset Multi-Color Film Map">
+                <RotateCcw size={11} />
+              </button>
+            )}
+            <button
+              className={`help-btn ${openHelp === 'map' ? 'active' : ''}`}
+              onClick={() => toggleHelp('map')}
+              title="How Multi-Color Film Map works"
+            >
+              <HelpCircle size={12} />
+            </button>
+          </div>
         </div>
 
         {openSections.map && (
@@ -798,13 +993,20 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             <Sliders size={12} /> Vivid Tone &amp; Contrast
             {hasToneActive && <span className="active-dot" />}
           </button>
-          <button
-            className={`help-btn ${openHelp === 'tone' ? 'active' : ''}`}
-            onClick={() => toggleHelp('tone')}
-            title="How Vivid Tone & Contrast works"
-          >
-            <HelpCircle size={12} />
-          </button>
+          <div className="section-actions">
+            {hasToneActive && (
+              <button className="module-reset-btn" onClick={resetTone} title="Reset Vivid Tone & Contrast">
+                <RotateCcw size={11} />
+              </button>
+            )}
+            <button
+              className={`help-btn ${openHelp === 'tone' ? 'active' : ''}`}
+              onClick={() => toggleHelp('tone')}
+              title="How Vivid Tone & Contrast works"
+            >
+              <HelpCircle size={12} />
+            </button>
+          </div>
         </div>
 
         {openSections.tone && (

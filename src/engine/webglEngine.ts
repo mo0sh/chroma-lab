@@ -1,4 +1,13 @@
-import { BaseToneParams, BlendMode, ChannelSource, EffectLayer, NoiseMode, PixelMode } from '../types';
+import {
+  BaseToneParams,
+  BlendMode,
+  BlurMode,
+  ChannelSource,
+  DitherType,
+  EffectLayer,
+  NoiseMode,
+  PixelMode,
+} from '../types';
 
 const VERT_SRC = `#version 300 es
 precision highp float;
@@ -48,27 +57,18 @@ void main() {
   vec4 tex = texture(u_tex, v_uv);
   vec3 c = tex.rgb;
 
-  // Exposure
   c *= pow(2.0, u_exposure);
-
-  // Warmth / Temperature shift
   c.r = clamp(c.r + u_warmth * 0.14, 0.0, 1.0);
   c.b = clamp(c.b - u_warmth * 0.14, 0.0, 1.0);
-
-  // Contrast
   c = clamp((c - 0.5) * u_contrast + 0.5, 0.0, 1.0);
 
-  // Hue Shift
   if (abs(u_hueShift) > 0.01) {
     c = clamp(hueRotate(c, u_hueShift), 0.0, 1.0);
   }
-
-  // Vibrance (boosts muted colors more than already saturated ones)
   if (abs(u_vibrance) > 0.001) {
     c = applyVibrance(c, u_vibrance);
   }
 
-  // Saturation
   float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
   c = clamp(mix(vec3(lum), c, u_saturation), 0.0, 1.0);
 
@@ -92,13 +92,19 @@ uniform int u_invertMask;
 uniform float u_maskFeather;
 
 uniform vec2 u_offset;
+uniform vec2 u_pivot;
 uniform float u_scale;
 uniform float u_rotation;
 uniform int u_hasOwnSource;
 
 uniform int u_pixelMode;
 uniform float u_pixelSize;
+uniform int u_ditherType;
 uniform float u_ditherStrength;
+uniform float u_halation;
+uniform int u_blurMode;
+uniform float u_blurAmount;
+uniform float u_blurFocus;
 
 uniform int u_noiseMode;
 uniform float u_noiseAmount;
@@ -239,23 +245,32 @@ vec3 applyBlend(vec3 base, vec3 top, int mode) {
   return top;
 }
 
+// Pivot-aware transform: supports arbitrary movable pivot (u_pivot in screen 0..1 coords)
 vec2 transformToSourceUv(vec2 uv) {
-  vec2 centered = (uv - 0.5) - vec2(u_offset.x, -u_offset.y);
-  vec2 px = centered * u_resolution;
+  vec2 px = uv * u_resolution;
+  vec2 pivotPx = vec2(u_pivot.x, 1.0 - u_pivot.y) * u_resolution;
+  vec2 offsetPx = vec2(u_offset.x, -u_offset.y) * u_resolution;
+  vec2 worldPivot = pivotPx + offsetPx;
 
-  float rad = radians(-u_rotation);
+  vec2 rel = px - worldPivot;
+
+  // Inverse rotation (positive rotation in screen coords is clockwise -> negative angle in GL Y-up)
+  float rad = radians(u_rotation);
   float cs = cos(rad);
   float sn = sin(rad);
-  vec2 rotPx = vec2(px.x * cs - px.y * sn, px.x * sn + px.y * cs);
-  vec2 scaledPx = rotPx / max(u_scale, 0.05);
+  vec2 rotRel = vec2(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs);
+
+  vec2 scaledRel = rotRel / max(u_scale, 0.05);
+  vec2 localCanvasPx = scaledRel + pivotPx;
+  vec2 centeredPx = localCanvasPx - u_resolution * 0.5;
 
   if (u_hasOwnSource == 1) {
     float fitScale = min(u_resolution.x / max(u_sourceResolution.x, 1.0),
                          u_resolution.y / max(u_sourceResolution.y, 1.0));
-    vec2 srcPx = scaledPx / max(fitScale, 0.0001);
+    vec2 srcPx = centeredPx / max(fitScale, 0.0001);
     return srcPx / max(u_sourceResolution, vec2(1.0)) + 0.5;
   } else {
-    return scaledPx / u_resolution + 0.5;
+    return localCanvasPx / u_resolution;
   }
 }
 
@@ -264,6 +279,43 @@ vec4 sampleSourceSafe(vec2 uv) {
     return vec4(0.0);
   }
   return texture(u_sourceTex, uv);
+}
+
+// Sample transformed source with optional Blur / Blur Gradient (Uniform, Linear Tilt-Shift, Radial)
+vec4 sampleWithBlur(vec2 canvasUv) {
+  vec2 baseSrcUv = transformToSourceUv(canvasUv);
+  if (u_blurMode == 0 || u_blurAmount <= 0.005) {
+    return sampleSourceSafe(baseSrcUv);
+  }
+
+  float blurFactor = 1.0;
+  if (u_blurMode == 2) {
+    float screenY = 1.0 - canvasUv.y;
+    blurFactor = smoothstep(0.06, 0.52, abs(screenY - u_blurFocus));
+  } else if (u_blurMode == 3) {
+    vec2 d = (canvasUv - vec2(0.5, 1.0 - u_blurFocus));
+    d.x *= u_resolution.x / max(u_resolution.y, 1.0);
+    blurFactor = smoothstep(0.12, 0.65, length(d));
+  }
+
+  float radiusPx = u_blurAmount * 22.0 * blurFactor;
+  if (radiusPx < 0.4) {
+    return sampleSourceSafe(baseSrcUv);
+  }
+
+  vec2 stepUv = vec2(radiusPx) / u_resolution;
+  vec4 acc = sampleSourceSafe(baseSrcUv) * 0.20;
+  const vec2 dirs[8] = vec2[8](
+    vec2( 1.0,  0.0), vec2(-1.0,  0.0),
+    vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+    vec2( 0.707,  0.707), vec2(-0.707,  0.707),
+    vec2( 0.707, -0.707), vec2(-0.707, -0.707)
+  );
+  for (int i = 0; i < 8; i++) {
+    acc += sampleSourceSafe(transformToSourceUv(canvasUv + dirs[i] * stepUv * 0.5)) * 0.06;
+    acc += sampleSourceSafe(transformToSourceUv(canvasUv + dirs[i] * stepUv * 1.0)) * 0.04;
+  }
+  return acc;
 }
 
 void main() {
@@ -280,7 +332,7 @@ void main() {
   vec2 canvasSampleUv = v_uv;
   float scanShade = 1.0;
 
-  if (u_pixelMode == 1 || u_pixelMode == 4) {
+  if (u_pixelMode == 1 || (u_pixelMode == 4 && u_ditherType == 0)) {
     float s = max(u_pixelSize, 1.0);
     vec2 q = (floor(px / s) + 0.5) * s;
     canvasSampleUv = clamp(q / u_resolution, 0.0, 1.0);
@@ -299,13 +351,9 @@ void main() {
   float rad = radians(u_rgbShiftAngle);
   vec2 shift = vec2(cos(rad), sin(rad)) * (u_rgbShift / u_resolution);
 
-  vec2 uvR = transformToSourceUv(canvasSampleUv + shift);
-  vec2 uvG = transformToSourceUv(canvasSampleUv);
-  vec2 uvB = transformToSourceUv(canvasSampleUv - shift);
-
-  vec4 sR = sampleSourceSafe(uvR);
-  vec4 sG = sampleSourceSafe(uvG);
-  vec4 sB = sampleSourceSafe(uvB);
+  vec4 sG = sampleWithBlur(canvasSampleUv);
+  vec4 sR = u_rgbShift > 0.2 ? sampleWithBlur(canvasSampleUv + shift) : sG;
+  vec4 sB = u_rgbShift > 0.2 ? sampleWithBlur(canvasSampleUv - shift) : sG;
 
   float srcAlpha = max(sG.a, max(sR.a, sB.a) * (u_rgbShift > 0.5 ? 0.85 : 0.0));
   float mixAmt = clamp(baseMixAmt * srcAlpha, 0.0, 1.0);
@@ -316,6 +364,27 @@ void main() {
   }
 
   vec3 c = vec3(sR.r, sG.g, sB.b);
+
+  // 35mm Analog Film Halation Glow (warm crimson-orange highlight bloom)
+  if (u_halation > 0.005) {
+    vec3 glow = vec3(0.0);
+    const vec2 hDirs[8] = vec2[8](
+      vec2( 1.0,  0.0), vec2(-1.0,  0.0),
+      vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+      vec2( 0.707,  0.707), vec2(-0.707,  0.707),
+      vec2( 0.707, -0.707), vec2(-0.707, -0.707)
+    );
+    vec2 hRad = vec2(10.0 + u_halation * 22.0) / u_resolution;
+    for (int i = 0; i < 8; i++) {
+      vec3 sp1 = sampleSourceSafe(transformToSourceUv(canvasSampleUv + hDirs[i] * hRad * 0.5)).rgb;
+      vec3 sp2 = sampleSourceSafe(transformToSourceUv(canvasSampleUv + hDirs[i] * hRad * 1.15)).rgb;
+      float l1 = smoothstep(0.55, 0.98, dot(sp1, vec3(0.299, 0.587, 0.114)));
+      float l2 = smoothstep(0.55, 0.98, dot(sp2, vec3(0.299, 0.587, 0.114)));
+      glow += sp1 * l1 * 0.085 + sp2 * l2 * 0.055;
+    }
+    vec3 halationTint = vec3(1.0, 0.28, 0.12);
+    c = clamp(c + glow * halationTint * u_halation * 1.65, 0.0, 1.0);
+  }
 
   c = vec3(
     pickChannel(c, u_channelMap.x),
@@ -349,10 +418,28 @@ void main() {
     c = floor(c * u_posterize + 0.5) / u_posterize;
   }
 
+  // Multi-type Dithering (Bayer 4x4, Halftone Dots, Engraved Lines, Stochastic Noise)
   if (u_pixelMode == 4) {
-    float s = max(u_pixelSize, 1.0);
-    float b = bayer4(floor(px / s));
-    vec3 dithered = step(vec3(b), c);
+    float s = max(u_pixelSize, 2.0);
+    vec3 dithered = c;
+    if (u_ditherType == 0) {
+      float b = bayer4(floor(px / s));
+      dithered = step(vec3(b), c);
+    } else if (u_ditherType == 1) {
+      vec2 cell = fract(px / s) - 0.5;
+      float dist = length(cell) * 1.4142;
+      dithered = vec3(
+        step(dist, sqrt(c.r)),
+        step(dist, sqrt(c.g)),
+        step(dist, sqrt(c.b))
+      );
+    } else if (u_ditherType == 2) {
+      float diag = abs(fract((px.x + px.y) / (s * 1.4)) - 0.5) * 2.0;
+      dithered = step(vec3(diag), c);
+    } else {
+      float rn = hash12(floor(px / max(s * 0.5, 1.0)));
+      dithered = step(vec3(rn), c);
+    }
     c = mix(c, dithered, u_ditherStrength);
   }
 
@@ -370,16 +457,13 @@ void main() {
     c = clamp(c + vec3(g), 0.0, 1.0);
   }
 
-  // Dedicated Noise & Texture Shader
   if (u_noiseMode > 0 && u_noiseAmount > 0.001) {
     float sc = max(u_noiseScale, 1.0);
     vec2 nCoord = floor(px / sc);
     if (u_noiseMode == 1) {
-      // Analog Film Grain (luma-weighted)
       float n = (hash12(nCoord + vec2(13.7, 29.3)) - 0.5) * 2.0;
       c = clamp(c + vec3(n * u_noiseAmount * 0.65), 0.0, 1.0);
     } else if (u_noiseMode == 2) {
-      // Vivid Chroma / RGB Color Noise
       vec3 cn = vec3(
         hash12(nCoord + vec2(1.1, 7.3)),
         hash12(nCoord + vec2(37.2, 19.8)),
@@ -387,12 +471,10 @@ void main() {
       ) - 0.5;
       c = clamp(c + cn * u_noiseAmount * 1.35, 0.0, 1.0);
     } else if (u_noiseMode == 3) {
-      // Perlin / fBM Organic Cloud Texture
       float f = fbmNoise(px / (sc * 10.0));
       vec3 cloud = mix(c * 0.55, c * 1.55 + vec3(0.08), f);
       c = clamp(mix(c, cloud, u_noiseAmount), 0.0, 1.0);
     } else if (u_noiseMode == 4) {
-      // Harsh High-Contrast TV / Glitch Static
       float s = step(0.5, hash12(nCoord + vec2(91.4, 17.2)));
       c = mix(c, vec3(s), u_noiseAmount * 0.85);
     }
@@ -445,7 +527,6 @@ void main() {
     }
 
     if (u_showMaskOutline == 1) {
-      // Zoom-compensated crisp 0.5 iso-contour (marching ants) + soft outer halo
       float stepImgPx = clamp(1.35 / max(u_zoom, 0.2), 1.0, 6.0);
       vec2 px = vec2(stepImgPx) / u_resolution;
       vec2 haloPx = vec2(stepImgPx * 2.1) / u_resolution;
@@ -458,7 +539,6 @@ void main() {
 
       float isEdge = clamp(abs(c0 - cR) + abs(c0 - cL) + abs(c0 - cU) + abs(c0 - cD), 0.0, 1.0);
 
-      // Subtle dark halo for contrast against bright highlights
       float hR = step(0.5, u_activeMaskInvert == 1 ? 1.0 - texture(u_activeMaskTex, clamp(v_uv + vec2(haloPx.x, 0.0), 0.0, 1.0)).r : texture(u_activeMaskTex, clamp(v_uv + vec2(haloPx.x, 0.0), 0.0, 1.0)).r);
       float hL = step(0.5, u_activeMaskInvert == 1 ? 1.0 - texture(u_activeMaskTex, clamp(v_uv - vec2(haloPx.x, 0.0), 0.0, 1.0)).r : texture(u_activeMaskTex, clamp(v_uv - vec2(haloPx.x, 0.0), 0.0, 1.0)).r);
       float hU = step(0.5, u_activeMaskInvert == 1 ? 1.0 - texture(u_activeMaskTex, clamp(v_uv + vec2(0.0, haloPx.y), 0.0, 1.0)).r : texture(u_activeMaskTex, clamp(v_uv + vec2(0.0, haloPx.y), 0.0, 1.0)).r);
@@ -470,7 +550,6 @@ void main() {
       }
 
       if (isEdge > 0.5) {
-        // Screen-space marching ants: consistent dash size regardless of zoom
         vec2 screenPx = v_uv * u_resolution * max(u_zoom, 0.2);
         float pattern = mod(screenPx.x + screenPx.y - u_time * 24.0, 12.0);
         float dash = step(6.0, pattern);
@@ -501,6 +580,20 @@ const PIXEL_MODE_MAP: Record<PixelMode, number> = {
   hex: 2,
   scanline: 3,
   dither: 4,
+};
+
+const DITHER_TYPE_MAP: Record<DitherType, number> = {
+  bayer: 0,
+  halftone: 1,
+  lines: 2,
+  noise: 3,
+};
+
+const BLUR_MODE_MAP: Record<BlurMode, number> = {
+  none: 0,
+  uniform: 1,
+  linear: 2,
+  radial: 3,
 };
 
 const NOISE_MODE_MAP: Record<NoiseMode, number> = {
@@ -742,7 +835,7 @@ export class ChromaWebGLEngine {
     gl.bindVertexArray(this.vao);
     gl.viewport(0, 0, this.width, this.height);
 
-    // Pass 0: Render Base Image with Base Tone & Vibrance into FBO 0
+    // Pass 0: Base Image with Base Tone & Vibrance
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos[0]);
     gl.useProgram(this.baseProg);
     const bloc = (name: string) => gl.getUniformLocation(this.baseProg, name);
@@ -773,11 +866,6 @@ export class ChromaWebGLEngine {
       if (!layer.visible || layer.opacity <= 0.001) continue;
 
       const ownEntry = layer.sourceImageId ? this.imageTextures.get(layer.sourceImageId) : undefined;
-      // Effect layers without their own image sample the adjusted base image from FBO[readIdx] or baseEntry?
-      // Sampling FBO[0] (when first) or adjusted base is great — using ownEntry ?? { tex: this.fboTexs[0]... }
-      // Actually if we use readIdx === 0 we can't read and write the same FBO, and we only read readIdx!
-      // When ownEntry is undefined (standard effect layer), sampling this.fboTexs[readIdx] lets Base Tone
-      // adjustments flow directly into masked shader layers!
       const useOwn = Boolean(ownEntry);
       const sourceTex = ownEntry ? ownEntry.tex : this.fboTexs[readIdx];
       const sourceW = ownEntry ? ownEntry.width : this.width;
@@ -798,6 +886,7 @@ export class ChromaWebGLEngine {
       gl.uniform2f(loc('u_sourceResolution'), sourceW, sourceH);
       gl.uniform1i(loc('u_hasOwnSource'), useOwn ? 1 : 0);
       gl.uniform2f(loc('u_offset'), tr.offsetX, tr.offsetY);
+      gl.uniform2f(loc('u_pivot'), tr.pivotX ?? 0.5, tr.pivotY ?? 0.5);
       gl.uniform1f(loc('u_scale'), tr.scale);
       gl.uniform1f(loc('u_rotation'), tr.rotation);
 
@@ -809,7 +898,12 @@ export class ChromaWebGLEngine {
 
       gl.uniform1i(loc('u_pixelMode'), PIXEL_MODE_MAP[fx.pixelMode]);
       gl.uniform1f(loc('u_pixelSize'), fx.pixelSize);
+      gl.uniform1i(loc('u_ditherType'), DITHER_TYPE_MAP[fx.ditherType ?? 'bayer']);
       gl.uniform1f(loc('u_ditherStrength'), fx.ditherStrength);
+      gl.uniform1f(loc('u_halation'), fx.halation ?? 0);
+      gl.uniform1i(loc('u_blurMode'), BLUR_MODE_MAP[fx.blurMode ?? 'none']);
+      gl.uniform1f(loc('u_blurAmount'), fx.blurAmount ?? 0);
+      gl.uniform1f(loc('u_blurFocus'), fx.blurFocus ?? 0.5);
 
       gl.uniform1i(loc('u_noiseMode'), NOISE_MODE_MAP[fx.noiseMode ?? 'none']);
       gl.uniform1f(loc('u_noiseAmount'), fx.noiseAmount ?? 0);
@@ -842,7 +936,7 @@ export class ChromaWebGLEngine {
 
       gl.uniform1f(loc('u_exposure'), fx.exposure);
       gl.uniform1f(loc('u_contrast'), fx.contrast);
-      gl.uniform1f(loc('u_vibrance'), fx.vibrance);
+      gl.uniform1f(loc('u_vibrance'), fx.vibrance ?? 0);
       gl.uniform1f(loc('u_saturation'), fx.saturation);
       gl.uniform1f(loc('u_hueShift'), fx.hueShift);
       gl.uniform1f(loc('u_posterize'), fx.posterize);

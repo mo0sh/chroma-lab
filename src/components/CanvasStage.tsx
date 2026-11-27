@@ -1,10 +1,19 @@
 import React, { useRef, useState, useCallback, useEffect } from 'react';
-import { MaskTool, ShapeKind } from '../types';
+import { LayerTransform, MaskTool, ShapeKind } from '../types';
 import { getShapePolygonPoints } from '../engine/maskUtils';
 
 interface Point {
   x: number;
   y: number;
+}
+
+interface GizmoDragState {
+  mode: 'move' | 'scale' | 'rotate' | 'pivot';
+  startPt: Point;
+  startTransform: LayerTransform;
+  worldPivot: Point;
+  startDist: number;
+  startAngle: number;
 }
 
 interface CanvasStageProps {
@@ -27,6 +36,10 @@ interface CanvasStageProps {
   setSplitX: (x: number) => void;
   spaceHeld: boolean;
 
+  activeTransform: LayerTransform | null;
+  activeLayerSourceSize: { width: number; height: number } | null;
+  onUpdateTransform: (patch: Partial<LayerTransform>) => void;
+
   onStrokeStart: (pt: Point) => void;
   onStrokeMove: (from: Point, to: Point) => void;
   onStrokeEnd: () => void;
@@ -40,10 +53,16 @@ interface CanvasStageProps {
     lassoPoints: Point[]
   ) => void;
   onColorRangePick: (pt: Point) => void;
-  onLayerMoveDelta: (dxNorm: number, dyNorm: number) => void;
   onDropFiles: (files: FileList) => void;
   showEmptyMaskBanner?: boolean;
   onApplyToWholeImage?: () => void;
+}
+
+function normalizeAngleDeg(deg: number): number {
+  let a = deg;
+  while (a > 180) a -= 360;
+  while (a < -180) a += 360;
+  return a;
 }
 
 export const CanvasStage: React.FC<CanvasStageProps> = ({
@@ -65,6 +84,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   splitX,
   setSplitX,
   spaceHeld,
+  activeTransform,
+  activeLayerSourceSize,
+  onUpdateTransform,
   onStrokeStart,
   onStrokeMove,
   onStrokeEnd,
@@ -73,7 +95,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   onPenEnd,
   onShapeComplete,
   onColorRangePick,
-  onLayerMoveDelta,
   onDropFiles,
   showEmptyMaskBanner,
   onApplyToWholeImage,
@@ -87,6 +108,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [dragOver, setDragOver] = useState(false);
 
   const lastPtRef = useRef<Point | null>(null);
+  const gizmoDragRef = useRef<GizmoDragState | null>(null);
   const panStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
   const shapeStartRef = useRef<Point | null>(null);
   const [shapeCurrent, setShapeCurrent] = useState<Point | null>(null);
@@ -120,6 +142,90 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     return () => el.removeEventListener('wheel', handleWheel);
   }, [setZoom]);
 
+  // Compute Transform Gizmo geometry (4 corners, top-center rotate handle, movable pivot)
+  const computeGizmoGeometry = useCallback(
+    (tr: LayerTransform) => {
+      let lx0 = 0;
+      let ly0 = 0;
+      let lx1 = imageWidth;
+      let ly1 = imageHeight;
+
+      if (activeLayerSourceSize && activeLayerSourceSize.width > 0 && activeLayerSourceSize.height > 0) {
+        const fit = Math.min(
+          imageWidth / activeLayerSourceSize.width,
+          imageHeight / activeLayerSourceSize.height
+        );
+        const w = activeLayerSourceSize.width * fit;
+        const h = activeLayerSourceSize.height * fit;
+        lx0 = (imageWidth - w) / 2;
+        ly0 = (imageHeight - h) / 2;
+        lx1 = lx0 + w;
+        ly1 = ly0 + h;
+      }
+
+      const pivotPx: Point = {
+        x: (tr.pivotX ?? 0.5) * imageWidth,
+        y: (tr.pivotY ?? 0.5) * imageHeight,
+      };
+      const worldPivot: Point = {
+        x: pivotPx.x + tr.offsetX * imageWidth,
+        y: pivotPx.y + tr.offsetY * imageHeight,
+      };
+
+      const rad = (tr.rotation * Math.PI) / 180;
+      const cs = Math.cos(rad);
+      const sn = Math.sin(rad);
+
+      const xform = (lx: number, ly: number): Point => {
+        const sx = (lx - pivotPx.x) * tr.scale;
+        const sy = (ly - pivotPx.y) * tr.scale;
+        return {
+          x: worldPivot.x + sx * cs - sy * sn,
+          y: worldPivot.y + sx * sn + sy * cs,
+        };
+      };
+
+      const corners = [xform(lx0, ly0), xform(lx1, ly0), xform(lx1, ly1), xform(lx0, ly1)];
+      const topMid = {
+        x: (corners[0].x + corners[1].x) / 2,
+        y: (corners[0].y + corners[1].y) / 2,
+      };
+      // Normal pointing outward from top edge
+      const ux = corners[1].x - corners[0].x;
+      const uy = corners[1].y - corners[0].y;
+      const len = Math.max(Math.hypot(ux, uy), 1);
+      const stemLen = 28 / Math.max(zoom, 0.25);
+      const rotHandle = {
+        x: topMid.x + (uy / len) * stemLen,
+        y: topMid.y - (ux / len) * stemLen,
+      };
+
+      return { corners, topMid, rotHandle, worldPivot, pivotPx };
+    },
+    [imageWidth, imageHeight, activeLayerSourceSize, zoom]
+  );
+
+  const startGizmoHandleDrag = (
+    e: React.PointerEvent,
+    mode: 'scale' | 'rotate' | 'pivot'
+  ) => {
+    if (!activeTransform || !containerRef.current) return;
+    e.stopPropagation();
+    const pt = clientToImage(e.clientX, e.clientY);
+    if (!pt) return;
+    containerRef.current.setPointerCapture(e.pointerId);
+    const { worldPivot } = computeGizmoGeometry(activeTransform);
+    gizmoDragRef.current = {
+      mode,
+      startPt: pt,
+      startTransform: { ...activeTransform },
+      worldPivot,
+      startDist: Math.max(6, Math.hypot(pt.x - worldPivot.x, pt.y - worldPivot.y)),
+      startAngle: Math.atan2(pt.y - worldPivot.y, pt.x - worldPivot.x),
+    };
+    setIsDragging(true);
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button === 1 || effectiveTool === 'pan') {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -152,8 +258,16 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsDragging(true);
 
-    if (effectiveTool === 'move') {
-      lastPtRef.current = pt;
+    if (effectiveTool === 'transform' && activeTransform) {
+      const { worldPivot } = computeGizmoGeometry(activeTransform);
+      gizmoDragRef.current = {
+        mode: 'move',
+        startPt: pt,
+        startTransform: { ...activeTransform },
+        worldPivot,
+        startDist: 1,
+        startAngle: 0,
+      };
     } else if (effectiveTool === 'brush' || effectiveTool === 'eraser') {
       lastPtRef.current = pt;
       onStrokeStart(pt);
@@ -192,14 +306,58 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     if (!isDragging || !pt) return;
 
-    if (effectiveTool === 'move') {
-      if (lastPtRef.current) {
-        const dxNorm = (pt.x - lastPtRef.current.x) / imageWidth;
-        const dyNorm = (pt.y - lastPtRef.current.y) / imageHeight;
-        onLayerMoveDelta(dxNorm, dyNorm);
+    if (effectiveTool === 'transform' && gizmoDragRef.current) {
+      const g = gizmoDragRef.current;
+      const st = g.startTransform;
+
+      if (g.mode === 'move') {
+        const dxNorm = (pt.x - g.startPt.x) / imageWidth;
+        const dyNorm = (pt.y - g.startPt.y) / imageHeight;
+        onUpdateTransform({
+          offsetX: Math.max(-1.5, Math.min(1.5, st.offsetX + dxNorm)),
+          offsetY: Math.max(-1.5, Math.min(1.5, st.offsetY + dyNorm)),
+        });
+      } else if (g.mode === 'scale') {
+        const distNow = Math.max(4, Math.hypot(pt.x - g.worldPivot.x, pt.y - g.worldPivot.y));
+        const nextScale = Math.max(0.1, Math.min(3.0, st.scale * (distNow / g.startDist)));
+        onUpdateTransform({ scale: Number(nextScale.toFixed(3)) });
+      } else if (g.mode === 'rotate') {
+        const angleNow = Math.atan2(pt.y - g.worldPivot.y, pt.x - g.worldPivot.x);
+        const deltaDeg = ((angleNow - g.startAngle) * 180) / Math.PI;
+        onUpdateTransform({
+          rotation: Math.round(normalizeAngleDeg(st.rotation + deltaDeg)),
+        });
+      } else if (g.mode === 'pivot') {
+        // Move pivot to cursor position WITHOUT shifting the layer visually
+        const startPivotPx = {
+          x: (st.pivotX ?? 0.5) * imageWidth,
+          y: (st.pivotY ?? 0.5) * imageHeight,
+        };
+        const dx = pt.x - g.worldPivot.x;
+        const dy = pt.y - g.worldPivot.y;
+        const rad = (-st.rotation * Math.PI) / 180;
+        const cs = Math.cos(rad);
+        const sn = Math.sin(rad);
+        const invScale = 1 / Math.max(st.scale, 0.05);
+        const localPx = {
+          x: startPivotPx.x + (dx * cs - dy * sn) * invScale,
+          y: startPivotPx.y + (dx * sn + dy * cs) * invScale,
+        };
+        const nextPivotX = Math.max(-0.5, Math.min(1.5, localPx.x / imageWidth));
+        const nextPivotY = Math.max(-0.5, Math.min(1.5, localPx.y / imageHeight));
+        const nextOffsetX = (pt.x - localPx.x) / imageWidth;
+        const nextOffsetY = (pt.y - localPx.y) / imageHeight;
+        onUpdateTransform({
+          pivotX: Number(nextPivotX.toFixed(4)),
+          pivotY: Number(nextPivotY.toFixed(4)),
+          offsetX: Number(Math.max(-1.5, Math.min(1.5, nextOffsetX)).toFixed(4)),
+          offsetY: Number(Math.max(-1.5, Math.min(1.5, nextOffsetY)).toFixed(4)),
+        });
       }
-      lastPtRef.current = pt;
-    } else if (effectiveTool === 'brush' || effectiveTool === 'eraser') {
+      return;
+    }
+
+    if (effectiveTool === 'brush' || effectiveTool === 'eraser') {
       if (lastPtRef.current) {
         onStrokeMove(lastPtRef.current, pt);
       }
@@ -235,8 +393,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (!isDragging) return;
     setIsDragging(false);
 
-    if (effectiveTool === 'move') {
-      lastPtRef.current = null;
+    if (effectiveTool === 'transform') {
+      gizmoDragRef.current = null;
     } else if (effectiveTool === 'brush' || effectiveTool === 'eraser') {
       onStrokeEnd();
       lastPtRef.current = null;
@@ -269,7 +427,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       ? isPanning
         ? 'grabbing'
         : 'grab'
-      : effectiveTool === 'move'
+      : effectiveTool === 'transform'
         ? 'move'
         : usesCustomRing
           ? 'none'
@@ -288,6 +446,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           shapeCurrent.y
         )
       : [];
+
+  const gizmo =
+    effectiveTool === 'transform' && activeTransform
+      ? computeGizmoGeometry(activeTransform)
+      : null;
+  const invZ = 1 / Math.max(zoom, 0.25);
 
   return (
     <div
@@ -346,7 +510,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               r={brushSize}
               fill={effectiveTool === 'eraser' ? 'rgba(255,42,95,0.12)' : 'rgba(0,245,212,0.12)'}
               stroke={effectiveTool === 'eraser' ? '#ff2a5f' : '#00f5d4'}
-              strokeWidth={1.6 / Math.max(zoom, 0.25)}
+              strokeWidth={1.6 * invZ}
             />
           )}
 
@@ -358,11 +522,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               r={penSize}
               fill={penErase ? 'rgba(255,42,95,0.14)' : `${penColor}33`}
               stroke={penErase ? '#ff2a5f' : penColor}
-              strokeWidth={1.8 / Math.max(zoom, 0.25)}
+              strokeWidth={1.8 * invZ}
             />
           )}
 
-          {/* Live Shape Preview (Ellipse or Extensible Polygon) */}
+          {/* Live Shape Preview */}
           {effectiveTool === 'shape' &&
             shapeKind === 'ellipse' &&
             shapeStartRef.current &&
@@ -374,7 +538,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 ry={Math.abs(shapeCurrent.y - shapeStartRef.current.y) / 2}
                 fill={shapeFill}
                 stroke={shapeStroke}
-                strokeWidth={2 / Math.max(zoom, 0.25)}
+                strokeWidth={2 * invZ}
                 strokeDasharray={`${6 / zoom} ${4 / zoom}`}
               />
             )}
@@ -384,7 +548,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               points={shapePreviewPts.map((p) => `${p.x},${p.y}`).join(' ')}
               fill={shapeFill}
               stroke={shapeStroke}
-              strokeWidth={2 / Math.max(zoom, 0.25)}
+              strokeWidth={2 * invZ}
               strokeDasharray={`${6 / zoom} ${4 / zoom}`}
             />
           )}
@@ -395,9 +559,98 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               points={lassoPoints.map((p) => `${p.x},${p.y}`).join(' ')}
               fill={shapeFill}
               stroke={shapeStroke}
-              strokeWidth={2 / Math.max(zoom, 0.25)}
+              strokeWidth={2 * invZ}
               strokeDasharray={`${6 / zoom} ${4 / zoom}`}
             />
+          )}
+
+          {/* Interactive Transform Gizmo (Corner Scale Nodes, Rotate Handle & Movable Center Pivot) */}
+          {gizmo && (
+            <g className="transform-gizmo">
+              <polygon
+                points={gizmo.corners.map((c) => `${c.x},${c.y}`).join(' ')}
+                fill="none"
+                stroke="#00f5d4"
+                strokeWidth={1.6 * invZ}
+                strokeDasharray={`${5 * invZ} ${4 * invZ}`}
+              />
+
+              {/* Rotate Stem + Handle */}
+              <line
+                x1={gizmo.topMid.x}
+                y1={gizmo.topMid.y}
+                x2={gizmo.rotHandle.x}
+                y2={gizmo.rotHandle.y}
+                stroke="#00f5d4"
+                strokeWidth={1.5 * invZ}
+              />
+              <circle
+                cx={gizmo.rotHandle.x}
+                cy={gizmo.rotHandle.y}
+                r={7 * invZ}
+                fill="#0b0d14"
+                stroke="#00f5d4"
+                strokeWidth={2 * invZ}
+                style={{ pointerEvents: 'auto', cursor: 'grab' }}
+                onPointerDown={(e) => startGizmoHandleDrag(e, 'rotate')}
+              >
+                <title>Drag to Rotate around Pivot</title>
+              </circle>
+
+              {/* 4 Corner Scale Nodes */}
+              {gizmo.corners.map((c, idx) => {
+                const hs = 9 * invZ;
+                const cursor = idx === 0 || idx === 2 ? 'nwse-resize' : 'nesw-resize';
+                return (
+                  <rect
+                    key={idx}
+                    x={c.x - hs / 2}
+                    y={c.y - hs / 2}
+                    width={hs}
+                    height={hs}
+                    rx={1.5 * invZ}
+                    fill="#0b0d14"
+                    stroke="#00f5d4"
+                    strokeWidth={1.8 * invZ}
+                    style={{ pointerEvents: 'auto', cursor }}
+                    onPointerDown={(e) => startGizmoHandleDrag(e, 'scale')}
+                  >
+                    <title>Drag corner to Scale</title>
+                  </rect>
+                );
+              })}
+
+              {/* Movable Rotation/Scale Pivot Target */}
+              <g
+                transform={`translate(${gizmo.worldPivot.x}, ${gizmo.worldPivot.y})`}
+                style={{ pointerEvents: 'auto', cursor: 'move' }}
+                onPointerDown={(e) => startGizmoHandleDrag(e, 'pivot')}
+              >
+                <title>Drag to move Rotation/Scale Pivot anywhere</title>
+                <circle
+                  r={10 * invZ}
+                  fill="rgba(11, 13, 20, 0.72)"
+                  stroke="#ffbe0b"
+                  strokeWidth={1.8 * invZ}
+                />
+                <line
+                  x1={-6 * invZ}
+                  y1={0}
+                  x2={6 * invZ}
+                  y2={0}
+                  stroke="#ffbe0b"
+                  strokeWidth={1.4 * invZ}
+                />
+                <line
+                  x1={0}
+                  y1={-6 * invZ}
+                  x2={0}
+                  y2={6 * invZ}
+                  stroke="#ffbe0b"
+                  strokeWidth={1.4 * invZ}
+                />
+              </g>
+            </g>
           )}
 
           {/* Compare Handle Pill */}
@@ -424,10 +677,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       </div>
 
       {showEmptyMaskBanner && (
-        <div
-          className="empty-mask-banner"
-          onPointerDown={(e) => e.stopPropagation()}
-        >
+        <div className="empty-mask-banner" onPointerDown={(e) => e.stopPropagation()}>
           <span>Mask is empty — paint with Brush/Lasso to reveal effects, or</span>
           <button
             className="btn xs active"
@@ -454,7 +704,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           {effectiveTool === 'pen' ? ` (${penSize}px)` : ''}
         </span>
         <span>•</span>
-        <span>X: Brush/Eraser · P: Pen · S: Shape · W: Color · G: Outline</span>
+        <span>X: Brush/Eraser · P: Pen · S: Shape · V: Transform · G: Outline</span>
       </div>
     </div>
   );

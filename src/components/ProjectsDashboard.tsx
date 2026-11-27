@@ -1,5 +1,14 @@
 import React, { useRef, useState } from 'react';
-import { Upload, Trash2, FolderOpen, ArrowLeft, Layers, Sparkles } from 'lucide-react';
+import {
+  Upload,
+  Trash2,
+  FolderOpen,
+  ArrowLeft,
+  Layers,
+  Sparkles,
+  Download,
+  FileUp,
+} from 'lucide-react';
 import { ImageAsset, SavedProjectRecord } from '../types';
 
 interface ProjectsDashboardProps {
@@ -8,6 +17,8 @@ interface ProjectsDashboardProps {
   starterSamples: ImageAsset[];
   onOpenProject: (project: SavedProjectRecord) => void;
   onDeleteProject: (id: string) => void;
+  onExportProjectJson: (project: SavedProjectRecord) => void;
+  onImportProjectJson: (file: File) => void;
   onCreateFromFile: (file: File) => void;
   onCreateFromSample: (sample: ImageAsset) => void;
   onCloseDashboard?: () => void;
@@ -27,11 +38,14 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
   starterSamples,
   onOpenProject,
   onDeleteProject,
+  onExportProjectJson,
+  onImportProjectJson,
   onCreateFromFile,
   onCreateFromSample,
   onCloseDashboard,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const jsonInputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
 
   return (
@@ -46,7 +60,10 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
         e.preventDefault();
         setDragOver(false);
         const f = e.dataTransfer.files?.[0];
-        if (f && f.type.startsWith('image/')) {
+        if (!f) return;
+        if (f.name.toLowerCase().endsWith('.json')) {
+          onImportProjectJson(f);
+        } else if (f.type.startsWith('image/')) {
           onCreateFromFile(f);
         }
       }}
@@ -59,6 +76,17 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) onCreateFromFile(f);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={jsonInputRef}
+        type="file"
+        accept=".json,application/json"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onImportProjectJson(f);
           e.target.value = '';
         }}
       />
@@ -75,7 +103,7 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
               CHROMA//LAB <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>PROJECTS</span>
             </div>
             <p className="dashboard-sub">
-              Each image is its own saved project with its layers, masks, drawings, and color grades.
+              Stored locally in your browser (IndexedDB), or export/import portable <code>.chromalab.json</code> project containers.
             </p>
           </div>
 
@@ -85,6 +113,13 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
                 <ArrowLeft size={13} /> Back to Editor
               </button>
             )}
+            <button
+              className="btn"
+              onClick={() => jsonInputRef.current?.click()}
+              title="Import a saved .chromalab.json project file"
+            >
+              <FileUp size={13} /> Import .json
+            </button>
             <button className="btn primary" onClick={() => fileInputRef.current?.click()}>
               <Upload size={13} /> New Project from Photo
             </button>
@@ -97,14 +132,13 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
         </div>
 
         <div className="project-grid">
-          {/* Upload / New Project Card */}
           <button
             className={`project-new-card ${dragOver ? 'drag-over' : ''}`}
             onClick={() => fileInputRef.current?.click()}
           >
             <Upload size={22} />
             <span>New Project</span>
-            <small>Click or drop a photo</small>
+            <small>Click or drop photo / .json</small>
           </button>
 
           {projects.map((proj) => (
@@ -144,22 +178,34 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
                 >
                   <FolderOpen size={11} /> Open
                 </button>
-                <button
-                  className="icon-btn-tiny danger"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeleteProject(proj.id);
-                  }}
-                  title="Delete project"
-                >
-                  <Trash2 size={13} />
-                </button>
+                <div style={{ display: 'flex', gap: 2 }}>
+                  <button
+                    className="icon-btn-tiny"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onExportProjectJson(proj);
+                    }}
+                    title="Download portable .chromalab.json container"
+                  >
+                    <Download size={13} />
+                  </button>
+                  <button
+                    className="icon-btn-tiny danger"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteProject(proj.id);
+                    }}
+                    title="Delete project"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
               </div>
             </div>
           ))}
         </div>
 
-        {/* Optional Starter Templates */}
+        {/* Starter Sample Scenes */}
         <div className="dashboard-section-label" style={{ marginTop: 28 }}>
           <Sparkles size={11} /> Start from a Sample Scene
         </div>

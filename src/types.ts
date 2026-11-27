@@ -19,19 +19,25 @@ export type BlendMode =
 
 export type PixelMode = 'none' | 'square' | 'hex' | 'scanline' | 'dither';
 
+export type DitherType = 'bayer' | 'halftone' | 'lines' | 'noise';
+
+export type BlurMode = 'none' | 'uniform' | 'linear' | 'radial';
+
 export type NoiseMode = 'none' | 'film' | 'chroma' | 'perlin' | 'static';
 
 export type ShapeKind = 'rect' | 'ellipse' | 'triangle' | 'diamond' | 'trapezoid' | 'star';
 
-export type MaskTool = 'brush' | 'eraser' | 'shape' | 'lasso' | 'wand' | 'pen' | 'move' | 'pan';
+export type MaskTool = 'brush' | 'eraser' | 'shape' | 'lasso' | 'wand' | 'pen' | 'transform' | 'pan';
 
 export type LayerKind = 'effect' | 'image' | 'paint';
 
 export interface LayerTransform {
-  offsetX: number; // normalized -1 to 1
-  offsetY: number; // normalized -1 to 1
-  scale: number;   // 0.1 to 3.0
+  offsetX: number;  // normalized -1.5 to 1.5
+  offsetY: number;  // normalized -1.5 to 1.5
+  scale: number;    // 0.1 to 3.0
   rotation: number; // -180 to 180 deg
+  pivotX: number;   // normalized 0..1 (default 0.5)
+  pivotY: number;   // normalized 0..1 (default 0.5)
 }
 
 export const DEFAULT_TRANSFORM: LayerTransform = {
@@ -39,6 +45,8 @@ export const DEFAULT_TRANSFORM: LayerTransform = {
   offsetY: 0,
   scale: 1,
   rotation: 0,
+  pivotX: 0.5,
+  pivotY: 0.5,
 };
 
 export interface BaseToneParams {
@@ -60,10 +68,15 @@ export const DEFAULT_BASE_TONE: BaseToneParams = {
 };
 
 export interface EffectParams {
-  // Pixelation & Dither
+  // Shaders & Pixelation
   pixelMode: PixelMode;
   pixelSize: number;
+  ditherType: DitherType;
   ditherStrength: number;
+  halation: number;
+  blurMode: BlurMode;
+  blurAmount: number;
+  blurFocus: number;
 
   // Noise & Texture Shader
   noiseMode: NoiseMode;
@@ -154,7 +167,12 @@ export interface SavedProjectRecord {
 export const DEFAULT_EFFECTS: EffectParams = {
   pixelMode: 'none',
   pixelSize: 12,
+  ditherType: 'bayer',
   ditherStrength: 0.65,
+  halation: 0,
+  blurMode: 'none',
+  blurAmount: 0.4,
+  blurFocus: 0.5,
 
   noiseMode: 'none',
   noiseAmount: 0.35,
