@@ -588,39 +588,50 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 stroke="#00f5d4"
                 strokeWidth={1.5 * invZ}
               />
-              <circle
-                cx={gizmo.rotHandle.x}
-                cy={gizmo.rotHandle.y}
-                r={7 * invZ}
-                fill="#0b0d14"
-                stroke="#00f5d4"
-                strokeWidth={2 * invZ}
+              <g
                 style={{ pointerEvents: 'auto', cursor: 'grab' }}
                 onPointerDown={(e) => startGizmoHandleDrag(e, 'rotate')}
               >
                 <title>Drag to Rotate around Pivot</title>
-              </circle>
+                <circle
+                  cx={gizmo.rotHandle.x}
+                  cy={gizmo.rotHandle.y}
+                  r={14 * invZ}
+                  fill="transparent"
+                />
+                <circle
+                  cx={gizmo.rotHandle.x}
+                  cy={gizmo.rotHandle.y}
+                  r={7 * invZ}
+                  fill="#0b0d14"
+                  stroke="#00f5d4"
+                  strokeWidth={2 * invZ}
+                />
+              </g>
 
               {/* 4 Corner Scale Nodes */}
               {gizmo.corners.map((c, idx) => {
-                const hs = 9 * invZ;
+                const hs = 10 * invZ;
                 const cursor = idx === 0 || idx === 2 ? 'nwse-resize' : 'nesw-resize';
                 return (
-                  <rect
+                  <g
                     key={idx}
-                    x={c.x - hs / 2}
-                    y={c.y - hs / 2}
-                    width={hs}
-                    height={hs}
-                    rx={1.5 * invZ}
-                    fill="#0b0d14"
-                    stroke="#00f5d4"
-                    strokeWidth={1.8 * invZ}
                     style={{ pointerEvents: 'auto', cursor }}
                     onPointerDown={(e) => startGizmoHandleDrag(e, 'scale')}
                   >
                     <title>Drag corner to Scale</title>
-                  </rect>
+                    <circle cx={c.x} cy={c.y} r={14 * invZ} fill="transparent" />
+                    <rect
+                      x={c.x - hs / 2}
+                      y={c.y - hs / 2}
+                      width={hs}
+                      height={hs}
+                      rx={1.5 * invZ}
+                      fill="#0b0d14"
+                      stroke="#00f5d4"
+                      strokeWidth={1.8 * invZ}
+                    />
+                  </g>
                 );
               })}
 
@@ -631,6 +642,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                 onPointerDown={(e) => startGizmoHandleDrag(e, 'pivot')}
               >
                 <title>Drag to move Rotation/Scale Pivot anywhere</title>
+                <circle r={15 * invZ} fill="transparent" />
                 <circle
                   r={10 * invZ}
                   fill="rgba(11, 13, 20, 0.72)"

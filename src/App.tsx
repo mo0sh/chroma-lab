@@ -171,6 +171,7 @@ export const App: React.FC = () => {
   const [projectName, setProjectName] = useState<string>(starterSamples[0].name);
   const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saving' | 'saved' | 'autosaved'>('idle');
   const [dirtyTick, setDirtyTick] = useState(0);
+  const [projectLoadNonce, setProjectLoadNonce] = useState(0);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
 
   // Current Project's Base Image & Secondary Assets (PNG / SVG)
@@ -250,6 +251,7 @@ export const App: React.FC = () => {
   const layersRef = useRef<EffectLayer[]>(layers);
   layersRef.current = layers;
   const hasUserEditedRef = useRef(false);
+  const saveFeedbackTimerRef = useRef<number | null>(null);
   const copiedMaskRef = useRef<HTMLCanvasElement | null>(null);
   const imageLayerUploadInputRef = useRef<HTMLInputElement>(null);
 
@@ -336,16 +338,6 @@ export const App: React.FC = () => {
   );
 
   // Initialize / re-initialize WebGL2 engine whenever editor view mounts
-  // Keep uploaded PNG/SVG assets synced to WebGL textures
-  useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine || viewMode !== 'editor') return;
-    Object.values(layerAssets).forEach((asset) => {
-      engine.uploadImage(asset.id, asset.source);
-    });
-    renderFrame(false);
-  }, [layerAssets, viewMode]);
-
   useEffect(() => {
     if (viewMode !== 'editor') return;
     const canvas = canvasRef.current;
@@ -421,7 +413,7 @@ export const App: React.FC = () => {
       }
     }
     fitToViewport(baseImage.width, baseImage.height);
-  }, [baseImage.id, baseImage.width, baseImage.height, viewMode]);
+  }, [baseImage.id, baseImage.width, baseImage.height, viewMode, projectLoadNonce]);
 
   // Keep uploaded PNG/SVG assets synced to WebGL textures
   useEffect(() => {
@@ -1167,7 +1159,13 @@ export const App: React.FC = () => {
         const updatedList = await listProjects();
         setSavedProjects(updatedList);
         setSaveFeedback(isAuto ? 'autosaved' : 'saved');
-        setTimeout(() => setSaveFeedback('idle'), 1800);
+        if (saveFeedbackTimerRef.current) {
+          window.clearTimeout(saveFeedbackTimerRef.current);
+        }
+        saveFeedbackTimerRef.current = window.setTimeout(() => {
+          setSaveFeedback('idle');
+          saveFeedbackTimerRef.current = null;
+        }, 1800);
       } catch {
         setSaveFeedback('idle');
       }
@@ -1225,6 +1223,7 @@ export const App: React.FC = () => {
       },
     ]);
     setActiveLayerId(firstLayerId);
+    setProjectLoadNonce((n) => n + 1);
     setViewMode('editor');
     setDirtyTick((t) => t + 1);
   }, []);
@@ -1298,6 +1297,7 @@ export const App: React.FC = () => {
     }));
     setLayers(migratedLayers);
     setActiveLayerId(migratedLayers.length > 0 ? migratedLayers[migratedLayers.length - 1].id : null);
+    setProjectLoadNonce((n) => n + 1);
     setViewMode('editor');
   }, []);
 
@@ -1389,21 +1389,33 @@ export const App: React.FC = () => {
     a.click();
   }, [renderFrame, projectName]);
 
-  // Keyboard shortcuts
-  // Keep uploaded PNG/SVG assets synced to WebGL textures
+  // Clean up save feedback timer & warn on unload only if recent edits haven't autosaved yet
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine || viewMode !== 'editor') return;
-    Object.values(layerAssets).forEach((asset) => {
-      engine.uploadImage(asset.id, asset.source);
-    });
-    renderFrame(false);
-  }, [layerAssets, viewMode]);
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasUserEditedRef.current) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      if (saveFeedbackTimerRef.current) {
+        window.clearTimeout(saveFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
+  // Keyboard shortcuts
   useEffect(() => {
     if (viewMode !== 'editor') return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         setSpaceHeld(true);
