@@ -38,6 +38,7 @@ interface CanvasStageProps {
 
   activeTransform: LayerTransform | null;
   activeLayerSourceSize: { width: number; height: number } | null;
+  onTransformStart?: () => void;
   onUpdateTransform: (patch: Partial<LayerTransform>) => void;
 
   onStrokeStart: (pt: Point) => void;
@@ -86,6 +87,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   spaceHeld,
   activeTransform,
   activeLayerSourceSize,
+  onTransformStart,
   onUpdateTransform,
   onStrokeStart,
   onStrokeMove,
@@ -213,6 +215,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     e.stopPropagation();
     const pt = clientToImage(e.clientX, e.clientY);
     if (!pt) return;
+    onTransformStart?.();
     containerRef.current.setPointerCapture(e.pointerId);
     const { worldPivot } = computeGizmoGeometry(activeTransform);
     gizmoDragRef.current = {
@@ -259,6 +262,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     setIsDragging(true);
 
     if (effectiveTool === 'transform' && activeTransform) {
+      onTransformStart?.();
       const { worldPivot } = computeGizmoGeometry(activeTransform);
       gizmoDragRef.current = {
         mode: 'move',

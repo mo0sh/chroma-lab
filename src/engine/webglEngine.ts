@@ -866,6 +866,7 @@ export class ChromaWebGLEngine {
       if (!layer.visible || layer.opacity <= 0.001) continue;
 
       const ownEntry = layer.sourceImageId ? this.imageTextures.get(layer.sourceImageId) : undefined;
+      if (layer.sourceImageId && !ownEntry) continue;
       const useOwn = Boolean(ownEntry);
       const sourceTex = ownEntry ? ownEntry.tex : this.fboTexs[readIdx];
       const sourceW = ownEntry ? ownEntry.width : this.width;

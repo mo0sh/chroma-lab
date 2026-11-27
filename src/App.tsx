@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   BaseToneParams,
+  BlendMode,
   DEFAULT_BASE_TONE,
   DEFAULT_EFFECTS,
   DEFAULT_TRANSFORM,
@@ -61,9 +62,27 @@ import { CanvasStage } from './components/CanvasStage';
 import { LeftPanel } from './components/LeftPanel';
 import { RightPanel } from './components/RightPanel';
 import { ProjectsDashboard } from './components/ProjectsDashboard';
+import { ConfirmModal } from './components/ConfirmModal';
 
 const CUSTOM_PRESETS_KEY = 'chromalab.customPresets.v1';
-let nextLayerUid = 2;
+const LAST_PROJECT_KEY = 'chromalab.lastProjectId.v1';
+
+type UndoEntry =
+  | { kind: 'mask'; data: ImageData }
+  | { kind: 'paint'; data: ImageData }
+  | { kind: 'transform'; data: LayerTransform }
+  | { kind: 'effects'; effects: EffectParams; blendMode: BlendMode };
+
+interface ConfirmDialogState {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  onConfirm: () => void;
+}
+
+function makeLayerId(): string {
+  return `layer-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
 
 function loadStoredCustomPresets(): Preset[] {
   try {
@@ -150,7 +169,9 @@ export const App: React.FC = () => {
   const [savedProjects, setSavedProjects] = useState<SavedProjectRecord[]>([]);
   const [projectId, setProjectId] = useState<string>(() => `proj-${Date.now()}`);
   const [projectName, setProjectName] = useState<string>(starterSamples[0].name);
-  const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saving' | 'saved' | 'autosaved'>('idle');
+  const [dirtyTick, setDirtyTick] = useState(0);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
 
   // Current Project's Base Image & Secondary Assets (PNG / SVG)
   const [baseImage, setBaseImage] = useState<ImageAsset>(starterSamples[0]);
@@ -218,26 +239,29 @@ export const App: React.FC = () => {
   const [aiRefining, setAiRefining] = useState(false);
   const [aiStatus, setAiStatus] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
-  // Refs for WebGL engine, mask canvases, paint canvases, clipboard, and undo
+  // Refs for WebGL engine, mask canvases, paint canvases, clipboard, and unified undo
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<ChromaWebGLEngine | null>(null);
   const maskCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const paintCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const activePenLayerIdRef = useRef<string | null>(null);
-  const maskUndoRef = useRef<Map<string, ImageData[]>>(new Map());
-  const paintUndoRef = useRef<Map<string, ImageData[]>>(new Map());
+  const undoStackRef = useRef<Map<string, UndoEntry[]>>(new Map());
+  const lastEffectUndoTsRef = useRef<number>(0);
+  const layersRef = useRef<EffectLayer[]>(layers);
+  layersRef.current = layers;
+  const hasUserEditedRef = useRef(false);
   const copiedMaskRef = useRef<HTMLCanvasElement | null>(null);
   const imageLayerUploadInputRef = useRef<HTMLInputElement>(null);
+
+  const markDirty = useCallback(() => {
+    hasUserEditedRef.current = true;
+    setDirtyTick((t) => t + 1);
+  }, []);
 
   const activeLayer = useMemo(
     () => (activeLayerId ? layers.find((l) => l.id === activeLayerId) : undefined),
     [layers, activeLayerId]
   );
-
-  // Load saved projects list on mount
-  useEffect(() => {
-    listProjects().then(setSavedProjects);
-  }, []);
 
   // Persist custom presets to localStorage
   useEffect(() => {
@@ -312,6 +336,16 @@ export const App: React.FC = () => {
   );
 
   // Initialize / re-initialize WebGL2 engine whenever editor view mounts
+  // Keep uploaded PNG/SVG assets synced to WebGL textures
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || viewMode !== 'editor') return;
+    Object.values(layerAssets).forEach((asset) => {
+      engine.uploadImage(asset.id, asset.source);
+    });
+    renderFrame(false);
+  }, [layerAssets, viewMode]);
+
   useEffect(() => {
     if (viewMode !== 'editor') return;
     const canvas = canvasRef.current;
@@ -389,6 +423,16 @@ export const App: React.FC = () => {
     fitToViewport(baseImage.width, baseImage.height);
   }, [baseImage.id, baseImage.width, baseImage.height, viewMode]);
 
+  // Keep uploaded PNG/SVG assets synced to WebGL textures
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || viewMode !== 'editor') return;
+    Object.values(layerAssets).forEach((asset) => {
+      engine.uploadImage(asset.id, asset.source);
+    });
+    renderFrame(false);
+  }, [layerAssets, viewMode]);
+
   useEffect(() => {
     if (viewMode !== 'editor') return;
     renderFrame(false, 0);
@@ -410,9 +454,7 @@ export const App: React.FC = () => {
 
   const computeUndoDepth = useCallback((layerId: string | null) => {
     if (!layerId) return 0;
-    const mLen = maskUndoRef.current.get(layerId)?.length ?? 0;
-    const pLen = paintUndoRef.current.get(layerId)?.length ?? 0;
-    return mLen + pLen;
+    return undoStackRef.current.get(layerId)?.length ?? 0;
   }, []);
 
   useEffect(() => {
@@ -425,71 +467,104 @@ export const App: React.FC = () => {
     }
   }, [activeLayerId, computeUndoDepth]);
 
+  const pushUndoEntry = useCallback(
+    (layerId: string, entry: UndoEntry) => {
+      const stack = undoStackRef.current.get(layerId) ?? [];
+      stack.push(entry);
+      if (stack.length > 30) stack.shift();
+      undoStackRef.current.set(layerId, stack);
+      setUndoDepth(stack.length);
+    },
+    []
+  );
+
   const pushMaskUndo = useCallback(
     (layerId: string) => {
       const mc = maskCanvasesRef.current.get(layerId);
       if (!mc) return;
-      const ctx = mc.getContext('2d')!;
-      const snap = ctx.getImageData(0, 0, mc.width, mc.height);
-      const stack = maskUndoRef.current.get(layerId) ?? [];
-      stack.push(snap);
-      if (stack.length > 20) stack.shift();
-      maskUndoRef.current.set(layerId, stack);
-      setUndoDepth(computeUndoDepth(layerId));
+      const snap = mc.getContext('2d')!.getImageData(0, 0, mc.width, mc.height);
+      pushUndoEntry(layerId, { kind: 'mask', data: snap });
     },
-    [computeUndoDepth]
+    [pushUndoEntry]
   );
 
   const pushPaintUndo = useCallback(
     (layerId: string) => {
       const pc = paintCanvasesRef.current.get(layerId);
       if (!pc) return;
-      const ctx = pc.getContext('2d')!;
-      const snap = ctx.getImageData(0, 0, pc.width, pc.height);
-      const stack = paintUndoRef.current.get(layerId) ?? [];
-      stack.push(snap);
-      if (stack.length > 25) stack.shift();
-      paintUndoRef.current.set(layerId, stack);
-      setUndoDepth(computeUndoDepth(layerId));
+      const snap = pc.getContext('2d')!.getImageData(0, 0, pc.width, pc.height);
+      pushUndoEntry(layerId, { kind: 'paint', data: snap });
     },
-    [computeUndoDepth]
+    [pushUndoEntry]
+  );
+
+  const pushTransformUndo = useCallback(
+    (layerId: string) => {
+      const target = layersRef.current.find((l) => l.id === layerId);
+      if (!target) return;
+      pushUndoEntry(layerId, { kind: 'transform', data: { ...target.transform } });
+    },
+    [pushUndoEntry]
+  );
+
+  const pushEffectsUndo = useCallback(
+    (layerId: string, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastEffectUndoTsRef.current < 700) {
+        return;
+      }
+      const target = layersRef.current.find((l) => l.id === layerId);
+      if (!target) return;
+      lastEffectUndoTsRef.current = now;
+      pushUndoEntry(layerId, {
+        kind: 'effects',
+        effects: { ...target.effects },
+        blendMode: target.blendMode,
+      });
+    },
+    [pushUndoEntry]
   );
 
   const handleUndo = useCallback(() => {
     if (!activeLayerId) return;
-    const pStack = paintUndoRef.current.get(activeLayerId);
-    const pc = paintCanvasesRef.current.get(activeLayerId);
-    const mStack = maskUndoRef.current.get(activeLayerId);
-    const mc = maskCanvasesRef.current.get(activeLayerId);
+    const stack = undoStackRef.current.get(activeLayerId);
+    if (!stack || stack.length === 0) return;
 
-    // On a paint layer (or while using Pen tool), undo Pen drawing first if paint history exists
-    if ((tool === 'pen' || activeLayer?.kind === 'paint') && pStack && pStack.length > 0 && pc) {
-      const prev = pStack.pop()!;
-      pc.getContext('2d')!.putImageData(prev, 0, 0);
-      setUndoDepth(computeUndoDepth(activeLayerId));
-      engineRef.current?.uploadImage(activeLayerId, pc);
-      renderFrame(false);
-      return;
-    }
+    const entry = stack.pop()!;
+    setUndoDepth(stack.length);
 
-    if (mStack && mStack.length > 0 && mc) {
-      const prev = mStack.pop()!;
-      mc.getContext('2d')!.putImageData(prev, 0, 0);
-      setUndoDepth(computeUndoDepth(activeLayerId));
-      engineRef.current?.uploadMask(activeLayerId, mc);
-      setActiveMaskEmpty(isMaskCanvasEmpty(mc));
-      renderFrame(false);
-      return;
+    if (entry.kind === 'mask') {
+      const mc = maskCanvasesRef.current.get(activeLayerId);
+      if (mc) {
+        mc.getContext('2d')!.putImageData(entry.data, 0, 0);
+        engineRef.current?.uploadMask(activeLayerId, mc);
+        setActiveMaskEmpty(isMaskCanvasEmpty(mc));
+        renderFrame(false);
+      }
+    } else if (entry.kind === 'paint') {
+      const pc = paintCanvasesRef.current.get(activeLayerId);
+      if (pc) {
+        pc.getContext('2d')!.putImageData(entry.data, 0, 0);
+        engineRef.current?.uploadImage(activeLayerId, pc);
+        renderFrame(false);
+      }
+    } else if (entry.kind === 'transform') {
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === activeLayerId ? { ...l, transform: { ...entry.data } } : l
+        )
+      );
+    } else if (entry.kind === 'effects') {
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === activeLayerId
+            ? { ...l, effects: { ...entry.effects }, blendMode: entry.blendMode }
+            : l
+        )
+      );
     }
-
-    if (pStack && pStack.length > 0 && pc) {
-      const prev = pStack.pop()!;
-      pc.getContext('2d')!.putImageData(prev, 0, 0);
-      setUndoDepth(computeUndoDepth(activeLayerId));
-      engineRef.current?.uploadImage(activeLayerId, pc);
-      renderFrame(false);
-    }
-  }, [activeLayerId, activeLayer?.kind, tool, computeUndoDepth, renderFrame]);
+    markDirty();
+  }, [activeLayerId, renderFrame, markDirty]);
 
   const syncMaskToGpu = useCallback(
     (layerId: string) => {
@@ -499,9 +574,10 @@ export const App: React.FC = () => {
       if (layerId === activeLayerId) {
         setActiveMaskEmpty(isMaskCanvasEmpty(mc));
       }
+      markDirty();
       renderFrame(false);
     },
-    [renderFrame, activeLayerId]
+    [renderFrame, activeLayerId, markDirty]
   );
 
   // Helper to get or auto-select a valid layer for mask tools if Base Photo was selected
@@ -552,7 +628,7 @@ export const App: React.FC = () => {
       if (activeLayer && activeLayer.kind === 'paint') {
         targetId = activeLayer.id;
       } else {
-        targetId = `layer-${nextLayerUid++}`;
+        targetId = makeLayerId();
         const mc = createMaskCanvas(baseImage.width, baseImage.height, true);
         maskCanvasesRef.current.set(targetId, mc);
         engineRef.current?.uploadMask(targetId, mc);
@@ -563,7 +639,7 @@ export const App: React.FC = () => {
 
         const paintLayer: EffectLayer = {
           id: targetId,
-          name: `Pen Drawing ${nextLayerUid - 1}`,
+          name: `Pen Drawing ${layers.length + 1}`,
           kind: 'paint',
           visible: true,
           opacity: 1,
@@ -584,10 +660,12 @@ export const App: React.FC = () => {
       pushPaintUndo(targetId);
       paintColorPenDab(pc, pt.x, pt.y, penSize, penColor, penOpacity, penHardness, penErase);
       engineRef.current?.uploadImage(targetId, pc);
+      markDirty();
       renderFrame(false);
     },
     [
       activeLayer,
+      layers.length,
       baseImage.width,
       baseImage.height,
       ensurePaintCanvas,
@@ -597,6 +675,7 @@ export const App: React.FC = () => {
       penOpacity,
       penHardness,
       penErase,
+      markDirty,
       renderFrame,
     ]
   );
@@ -620,9 +699,10 @@ export const App: React.FC = () => {
         penErase
       );
       engineRef.current?.uploadImage(targetId, pc);
+      markDirty();
       renderFrame(false);
     },
-    [penSize, penColor, penOpacity, penHardness, penErase, renderFrame]
+    [penSize, penColor, penOpacity, penHardness, penErase, markDirty, renderFrame]
   );
 
   const handleClearPaintLayer = useCallback(() => {
@@ -632,8 +712,9 @@ export const App: React.FC = () => {
     pushPaintUndo(activeLayer.id);
     clearPaintCanvas(pc);
     engineRef.current?.uploadImage(activeLayer.id, pc);
+    markDirty();
     renderFrame(false);
-  }, [activeLayer, pushPaintUndo, renderFrame]);
+  }, [activeLayer, pushPaintUndo, markDirty, renderFrame]);
 
   // Shape / Lasso completion
   const handleShapeComplete = useCallback(
@@ -794,14 +875,14 @@ export const App: React.FC = () => {
 
   // Layer management (creates a clean, empty FX layer with no random effects)
   const handleAddLayer = useCallback(() => {
-    const id = `layer-${nextLayerUid++}`;
+    const id = makeLayerId();
     const mc = createMaskCanvas(baseImage.width, baseImage.height, false);
     maskCanvasesRef.current.set(id, mc);
     engineRef.current?.uploadMask(id, mc);
 
     const newLayer: EffectLayer = {
       id,
-      name: `FX Layer ${nextLayerUid - 1}`,
+      name: `FX Layer ${layers.length + 1}`,
       kind: 'effect',
       visible: true,
       opacity: 1,
@@ -815,7 +896,8 @@ export const App: React.FC = () => {
     };
     setLayers((prev) => [...prev, newLayer]);
     setActiveLayerId(id);
-  }, [baseImage.width, baseImage.height]);
+    markDirty();
+  }, [baseImage.width, baseImage.height, layers.length, markDirty]);
 
   const handleAddImageFileAsLayer = useCallback(
     async (file: File) => {
@@ -823,7 +905,7 @@ export const App: React.FC = () => {
       engineRef.current?.uploadImage(asset.id, asset.source);
       setLayerAssets((prev) => ({ ...prev, [asset.id]: asset }));
 
-      const newLayerId = `layer-${nextLayerUid++}`;
+      const newLayerId = makeLayerId();
       const mc = createMaskCanvas(baseImage.width, baseImage.height, true);
       maskCanvasesRef.current.set(newLayerId, mc);
       engineRef.current?.uploadMask(newLayerId, mc);
@@ -845,15 +927,16 @@ export const App: React.FC = () => {
       setLayers((prev) => [...prev, imgLayer]);
       setActiveLayerId(newLayerId);
       setTool('transform');
+      markDirty();
     },
-    [baseImage.width, baseImage.height]
+    [baseImage.width, baseImage.height, markDirty]
   );
 
   const handleDuplicateLayer = useCallback(
     (id: string) => {
       const target = layers.find((l) => l.id === id);
       if (!target) return;
-      const newId = `layer-${nextLayerUid++}`;
+      const newId = makeLayerId();
       const srcMask = maskCanvasesRef.current.get(id);
       const dupMask = createMaskCanvas(baseImage.width, baseImage.height, false);
       if (srcMask) dupMask.getContext('2d')!.drawImage(srcMask, 0, 0);
@@ -880,16 +963,16 @@ export const App: React.FC = () => {
       };
       setLayers((prev) => [...prev, copy]);
       setActiveLayerId(newId);
+      markDirty();
     },
-    [layers, baseImage.width, baseImage.height]
+    [layers, baseImage.width, baseImage.height, markDirty]
   );
 
   const handleDeleteLayer = useCallback(
     (id: string) => {
       maskCanvasesRef.current.delete(id);
       paintCanvasesRef.current.delete(id);
-      maskUndoRef.current.delete(id);
-      paintUndoRef.current.delete(id);
+      undoStackRef.current.delete(id);
       engineRef.current?.deleteMask(id);
       engineRef.current?.deleteImage(id);
       setLayers((prev) => {
@@ -899,51 +982,64 @@ export const App: React.FC = () => {
         }
         return next;
       });
+      markDirty();
     },
-    [activeLayerId]
+    [activeLayerId, markDirty]
   );
 
-  const handleMoveLayer = useCallback((id: string, dir: 'up' | 'down') => {
-    setLayers((prev) => {
-      const idx = prev.findIndex((l) => l.id === id);
-      if (idx === -1) return prev;
-      const targetIdx = dir === 'up' ? idx + 1 : idx - 1;
-      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
-      const next = [...prev];
-      const [item] = next.splice(idx, 1);
-      next.splice(targetIdx, 0, item);
-      return next;
-    });
-  }, []);
+  const handleMoveLayer = useCallback(
+    (id: string, dir: 'up' | 'down') => {
+      setLayers((prev) => {
+        const idx = prev.findIndex((l) => l.id === id);
+        if (idx === -1) return prev;
+        const targetIdx = dir === 'up' ? idx + 1 : idx - 1;
+        if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+        const next = [...prev];
+        const [item] = next.splice(idx, 1);
+        next.splice(targetIdx, 0, item);
+        return next;
+      });
+      markDirty();
+    },
+    [markDirty]
+  );
 
-  const handleUpdateLayer = useCallback((id: string, patch: Partial<EffectLayer>) => {
-    setLayers((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
-  }, []);
+  const handleUpdateLayer = useCallback(
+    (id: string, patch: Partial<EffectLayer>) => {
+      setLayers((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
+      markDirty();
+    },
+    [markDirty]
+  );
 
   const handleUpdateLayerTransform = useCallback(
     (id: string, patch: Partial<LayerTransform>) => {
       setLayers((prev) =>
         prev.map((l) => (l.id === id ? { ...l, transform: { ...l.transform, ...patch } } : l))
       );
+      markDirty();
     },
-    []
+    [markDirty]
   );
 
   const handleUpdateEffects = useCallback(
     (patch: Partial<EffectParams>) => {
       if (!activeLayerId) return;
+      pushEffectsUndo(activeLayerId, false);
       setLayers((prev) =>
         prev.map((l) =>
           l.id === activeLayerId ? { ...l, effects: { ...l.effects, ...patch } } : l
         )
       );
+      markDirty();
     },
-    [activeLayerId]
+    [activeLayerId, pushEffectsUndo, markDirty]
   );
 
   const handleApplyPreset = useCallback(
     (preset: Preset) => {
       if (!activeLayerId) return;
+      pushEffectsUndo(activeLayerId, true);
       setLayers((prev) =>
         prev.map((l) =>
           l.id === activeLayerId
@@ -955,8 +1051,9 @@ export const App: React.FC = () => {
             : l
         )
       );
+      markDirty();
     },
-    [activeLayerId]
+    [activeLayerId, pushEffectsUndo, markDirty]
   );
 
   const handleSaveCustomPreset = useCallback(
@@ -985,83 +1082,114 @@ export const App: React.FC = () => {
     [activeLayer]
   );
 
-  const handleDeleteCustomPreset = useCallback((id: string) => {
-    setCustomPresets((prev) => prev.filter((p) => p.id !== id));
-  }, []);
+  const handleDeleteCustomPreset = useCallback(
+    (id: string) => {
+      const target = customPresets.find((p) => p.id === id);
+      if (!target) return;
+      setConfirmDialog({
+        title: 'Delete Custom Preset?',
+        message: `Are you sure you want to delete "${target.name}"? This cannot be undone.`,
+        confirmLabel: 'Delete Preset',
+        onConfirm: () => {
+          setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+          setConfirmDialog(null);
+        },
+      });
+    },
+    [customPresets]
+  );
 
-  // Project Save / Open / Create / Delete (IndexedDB)
-  const handleSaveProject = useCallback(async () => {
-    setSaveFeedback('saving');
-    try {
-      const canvas = canvasRef.current;
-      let thumbUrl = baseImage.thumbnailUrl;
-      if (canvas) {
-        renderFrame(true);
-        // Generate compact JPEG thumbnail for dashboard gallery
-        const t = document.createElement('canvas');
-        const tw = 440;
-        const th = Math.max(120, Math.round((canvas.height / canvas.width) * tw));
-        t.width = tw;
-        t.height = th;
-        t.getContext('2d')!.drawImage(canvas, 0, 0, tw, th);
-        thumbUrl = t.toDataURL('image/jpeg', 0.8);
-        renderFrame(false);
-      }
-
-      const masks: Record<string, string> = {};
-      const paints: Record<string, string> = {};
-      for (const layer of layers) {
-        const mc = maskCanvasesRef.current.get(layer.id);
-        if (mc) masks[layer.id] = mc.toDataURL('image/png');
-        if (layer.kind === 'paint') {
-          const pc = paintCanvasesRef.current.get(layer.id);
-          if (pc) paints[layer.id] = pc.toDataURL('image/png');
+  // Project Save / Autosave / Open / Create / Delete (IndexedDB)
+  const saveCurrentProject = useCallback(
+    async (isAuto = false) => {
+      setSaveFeedback('saving');
+      try {
+        const canvas = canvasRef.current;
+        let thumbUrl = baseImage.thumbnailUrl;
+        if (canvas) {
+          renderFrame(true);
+          const t = document.createElement('canvas');
+          const tw = 440;
+          const th = Math.max(120, Math.round((canvas.height / canvas.width) * tw));
+          t.width = tw;
+          t.height = th;
+          t.getContext('2d')!.drawImage(canvas, 0, 0, tw, th);
+          thumbUrl = t.toDataURL('image/jpeg', 0.8);
+          renderFrame(false);
         }
-      }
 
-      const serializedAssets: SavedProjectRecord['assets'] = {};
-      for (const layer of layers) {
-        if (layer.kind === 'image' && layer.sourceImageId && layerAssets[layer.sourceImageId]) {
-          const a = layerAssets[layer.sourceImageId];
-          serializedAssets[a.id] = {
-            name: a.name,
-            width: a.width,
-            height: a.height,
-            dataUrl: sourceToDataUrl(a.source, 'image/png'),
-          };
+        const masks: Record<string, string> = {};
+        const paints: Record<string, string> = {};
+        for (const layer of layers) {
+          const mc = maskCanvasesRef.current.get(layer.id);
+          if (mc) masks[layer.id] = mc.toDataURL('image/png');
+          if (layer.kind === 'paint') {
+            const pc = paintCanvasesRef.current.get(layer.id);
+            if (pc) paints[layer.id] = pc.toDataURL('image/png');
+          }
         }
+
+        const serializedAssets: SavedProjectRecord['assets'] = {};
+        for (const layer of layers) {
+          if (layer.kind === 'image' && layer.sourceImageId && layerAssets[layer.sourceImageId]) {
+            const a = layerAssets[layer.sourceImageId];
+            serializedAssets[a.id] = {
+              name: a.name,
+              width: a.width,
+              height: a.height,
+              dataUrl: sourceToDataUrl(a.source, 'image/png'),
+            };
+          }
+        }
+
+        const record: SavedProjectRecord = {
+          id: projectId,
+          name: projectName.trim() || 'Untitled Project',
+          updatedAt: Date.now(),
+          width: baseImage.width,
+          height: baseImage.height,
+          thumbnailDataUrl: thumbUrl,
+          baseImageDataUrl: sourceToDataUrl(baseImage.source, 'image/png'),
+          baseTone: { ...baseTone },
+          layers,
+          masks,
+          paints,
+          assets: serializedAssets,
+        };
+
+        await saveProjectRecord(record);
+        try {
+          localStorage.setItem(LAST_PROJECT_KEY, projectId);
+        } catch {
+          // ignore
+        }
+        hasUserEditedRef.current = false;
+        const updatedList = await listProjects();
+        setSavedProjects(updatedList);
+        setSaveFeedback(isAuto ? 'autosaved' : 'saved');
+        setTimeout(() => setSaveFeedback('idle'), 1800);
+      } catch {
+        setSaveFeedback('idle');
       }
+    },
+    [projectId, projectName, baseImage, baseTone, layers, layerAssets, renderFrame]
+  );
 
-      const record: SavedProjectRecord = {
-        id: projectId,
-        name: projectName.trim() || 'Untitled Project',
-        updatedAt: Date.now(),
-        width: baseImage.width,
-        height: baseImage.height,
-        thumbnailDataUrl: thumbUrl,
-        baseImageDataUrl: sourceToDataUrl(baseImage.source, 'image/png'),
-        baseTone: { ...baseTone },
-        layers,
-        masks,
-        paints,
-        assets: serializedAssets,
-      };
+  const handleSaveProject = useCallback(() => saveCurrentProject(false), [saveCurrentProject]);
 
-      await saveProjectRecord(record);
-      const updatedList = await listProjects();
-      setSavedProjects(updatedList);
-      setSaveFeedback('saved');
-      setTimeout(() => setSaveFeedback('idle'), 1800);
-    } catch {
-      setSaveFeedback('idle');
-    }
-  }, [projectId, projectName, baseImage, baseTone, layers, layerAssets, renderFrame]);
+  // Debounced Autosave (1.5s after any edit)
+  useEffect(() => {
+    if (viewMode !== 'editor' || !hasUserEditedRef.current || dirtyTick === 0) return;
+    const timer = window.setTimeout(() => {
+      saveCurrentProject(true);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [dirtyTick, viewMode, saveCurrentProject]);
 
   const resetProjectCanvases = () => {
     maskCanvasesRef.current.clear();
     paintCanvasesRef.current.clear();
-    maskUndoRef.current.clear();
-    paintUndoRef.current.clear();
+    undoStackRef.current.clear();
     setUndoDepth(0);
     setSampledColor(null);
   };
@@ -1069,11 +1197,12 @@ export const App: React.FC = () => {
   const handleCreateProjectFromAsset = useCallback((asset: ImageAsset) => {
     resetProjectCanvases();
     const newProjId = `proj-${Date.now()}`;
-    const firstLayerId = `layer-${nextLayerUid++}`;
+    const firstLayerId = makeLayerId();
 
     const mc = createMaskCanvas(asset.width, asset.height, false);
     maskCanvasesRef.current.set(firstLayerId, mc);
 
+    hasUserEditedRef.current = true;
     setProjectId(newProjId);
     setProjectName(asset.name);
     setBaseImage(asset);
@@ -1082,12 +1211,12 @@ export const App: React.FC = () => {
     setLayers([
       {
         id: firstLayerId,
-        name: 'Effect Layer 1',
+        name: 'FX Layer 1',
         kind: 'effect',
         visible: true,
         opacity: 1,
         blendMode: 'normal',
-        maskEnabled: false, // Immediately show FX on new projects until user paints/selects a mask
+        maskEnabled: false,
         invertMask: false,
         maskFeather: 4,
         sourceImageId: null,
@@ -1097,6 +1226,7 @@ export const App: React.FC = () => {
     ]);
     setActiveLayerId(firstLayerId);
     setViewMode('editor');
+    setDirtyTick((t) => t + 1);
   }, []);
 
   const handleCreateProjectFromFile = useCallback(
@@ -1150,6 +1280,12 @@ export const App: React.FC = () => {
       }
     }
 
+    hasUserEditedRef.current = false;
+    try {
+      localStorage.setItem(LAST_PROJECT_KEY, record.id);
+    } catch {
+      // ignore
+    }
     setProjectId(record.id);
     setProjectName(record.name);
     setBaseImage(loadedBase);
@@ -1165,11 +1301,48 @@ export const App: React.FC = () => {
     setViewMode('editor');
   }, []);
 
-  const handleDeleteProject = useCallback(async (id: string) => {
-    await deleteProjectRecord(id);
-    const updated = await listProjects();
-    setSavedProjects(updated);
-  }, []);
+  // Load saved projects & auto-restore last active project on mount
+  useEffect(() => {
+    listProjects().then((items) => {
+      setSavedProjects(items);
+      try {
+        const lastId = localStorage.getItem(LAST_PROJECT_KEY);
+        if (lastId) {
+          const found = items.find((p) => p.id === lastId);
+          if (found) {
+            handleOpenSavedProject(found);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    });
+  }, [handleOpenSavedProject]);
+
+  const handleDeleteProject = useCallback(
+    (id: string) => {
+      const target = savedProjects.find((p) => p.id === id);
+      setConfirmDialog({
+        title: 'Delete Project?',
+        message: `Are you sure you want to permanently delete "${target?.name || 'this project'}"?`,
+        confirmLabel: 'Delete Project',
+        onConfirm: async () => {
+          setConfirmDialog(null);
+          await deleteProjectRecord(id);
+          try {
+            if (localStorage.getItem(LAST_PROJECT_KEY) === id) {
+              localStorage.removeItem(LAST_PROJECT_KEY);
+            }
+          } catch {
+            // ignore
+          }
+          const updated = await listProjects();
+          setSavedProjects(updated);
+        },
+      });
+    },
+    [savedProjects]
+  );
 
   const handleExportProjectJson = useCallback((record: SavedProjectRecord) => {
     const blob = new Blob([JSON.stringify(record, null, 2)], { type: 'application/json' });
@@ -1217,6 +1390,16 @@ export const App: React.FC = () => {
   }, [renderFrame, projectName]);
 
   // Keyboard shortcuts
+  // Keep uploaded PNG/SVG assets synced to WebGL textures
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || viewMode !== 'editor') return;
+    Object.values(layerAssets).forEach((asset) => {
+      engine.uploadImage(asset.id, asset.source);
+    });
+    renderFrame(false);
+  }, [layerAssets, viewMode]);
+
   useEffect(() => {
     if (viewMode !== 'editor') return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1273,6 +1456,17 @@ export const App: React.FC = () => {
     };
   }, [viewMode, tool, handleUndo, handleMaskInvertPixels, handleSaveProject]);
 
+  const confirmModalEl = (
+    <ConfirmModal
+      open={Boolean(confirmDialog)}
+      title={confirmDialog?.title ?? ''}
+      message={confirmDialog?.message ?? ''}
+      confirmLabel={confirmDialog?.confirmLabel}
+      onConfirm={() => confirmDialog?.onConfirm()}
+      onCancel={() => setConfirmDialog(null)}
+    />
+  );
+
   if (viewMode === 'dashboard') {
     return (
       <div className="app-shell">
@@ -1288,6 +1482,7 @@ export const App: React.FC = () => {
           onCreateFromSample={handleCreateProjectFromAsset}
           onCloseDashboard={() => setViewMode('editor')}
         />
+        {confirmModalEl}
       </div>
     );
   }
@@ -1323,7 +1518,12 @@ export const App: React.FC = () => {
 
           <button
             className="btn"
-            onClick={() => setViewMode('dashboard')}
+            onClick={async () => {
+              if (hasUserEditedRef.current) {
+                await saveCurrentProject(true);
+              }
+              setViewMode('dashboard');
+            }}
             title="Open Projects Dashboard"
           >
             <FolderKanban size={13} /> Projects
@@ -1333,17 +1533,30 @@ export const App: React.FC = () => {
             type="text"
             className="project-name-input"
             value={projectName}
-            onChange={(e) => setProjectName(e.target.value)}
+            onChange={(e) => {
+              setProjectName(e.target.value);
+              markDirty();
+            }}
             title="Rename this project"
           />
 
           <button
-            className={`btn ${saveFeedback === 'saved' ? 'active' : ''}`}
+            className={`btn ${saveFeedback === 'saved' || saveFeedback === 'autosaved' ? 'active' : ''}`}
             onClick={handleSaveProject}
             title="Save project to Projects Dashboard (Ctrl+S)"
           >
-            {saveFeedback === 'saved' ? <Check size={13} /> : <Save size={13} />}
-            {saveFeedback === 'saving' ? 'Saving...' : saveFeedback === 'saved' ? 'Saved' : 'Save'}
+            {saveFeedback === 'saved' || saveFeedback === 'autosaved' ? (
+              <Check size={13} />
+            ) : (
+              <Save size={13} />
+            )}
+            {saveFeedback === 'saving'
+              ? 'Saving...'
+              : saveFeedback === 'autosaved'
+                ? 'Autosaved'
+                : saveFeedback === 'saved'
+                  ? 'Saved'
+                  : 'Save'}
           </button>
         </div>
 
@@ -1443,6 +1656,9 @@ export const App: React.FC = () => {
           onDeleteLayer={handleDeleteLayer}
           onMoveLayer={handleMoveLayer}
           onUpdateLayer={handleUpdateLayer}
+          onTransformStart={() => {
+            if (activeLayerId) pushTransformUndo(activeLayerId);
+          }}
           onUpdateLayerTransform={handleUpdateLayerTransform}
           onMaskFill={handleMaskFill}
           onMaskInvertPixels={handleMaskInvertPixels}
@@ -1482,6 +1698,9 @@ export const App: React.FC = () => {
                 }
               : null
           }
+          onTransformStart={() => {
+            if (activeLayerId) pushTransformUndo(activeLayerId);
+          }}
           onUpdateTransform={(patch) => {
             if (activeLayerId) handleUpdateLayerTransform(activeLayerId, patch);
           }}
@@ -1514,7 +1733,10 @@ export const App: React.FC = () => {
         <RightPanel
           layer={activeLayer}
           baseTone={baseTone}
-          onUpdateBaseTone={(patch) => setBaseTone((prev) => ({ ...prev, ...patch }))}
+          onUpdateBaseTone={(patch) => {
+            setBaseTone((prev) => ({ ...prev, ...patch }));
+            markDirty();
+          }}
           presets={allPresets}
           onUpdateEffects={handleUpdateEffects}
           onApplyPreset={handleApplyPreset}
@@ -1522,6 +1744,7 @@ export const App: React.FC = () => {
           onDeleteCustomPreset={handleDeleteCustomPreset}
         />
       </main>
+      {confirmModalEl}
     </div>
   );
 };

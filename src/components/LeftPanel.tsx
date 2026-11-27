@@ -86,6 +86,7 @@ interface LeftPanelProps {
   onDeleteLayer: (id: string) => void;
   onMoveLayer: (id: string, dir: 'up' | 'down') => void;
   onUpdateLayer: (id: string, patch: Partial<EffectLayer>) => void;
+  onTransformStart: () => void;
   onUpdateLayerTransform: (id: string, patch: Partial<LayerTransform>) => void;
 
   onMaskFill: (mode: 'white' | 'black') => void;
@@ -161,6 +162,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   onDeleteLayer,
   onMoveLayer,
   onUpdateLayer,
+  onTransformStart,
   onUpdateLayerTransform,
   onMaskFill,
   onMaskInvertPixels,
@@ -222,7 +224,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
             className="btn xs"
             onClick={onUndo}
             disabled={!canUndo}
-            title="Undo Mask or Pen Stroke (Ctrl+Z)"
+            title="Undo Mask, Pen, Transform, or FX (Ctrl+Z)"
           >
             <Undo2 size={12} /> Undo
           </button>
@@ -847,9 +849,10 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                   <button
                     className="btn xs"
                     style={{ height: 20, padding: '0 5px' }}
-                    onClick={() =>
-                      onUpdateLayerTransform(activeLayer.id, { ...DEFAULT_TRANSFORM })
-                    }
+                    onClick={() => {
+                      onTransformStart();
+                      onUpdateLayerTransform(activeLayer.id, { ...DEFAULT_TRANSFORM });
+                    }}
                     title="Reset position, scale, rotation, and pivot"
                   >
                     <RotateCcw size={10} /> Reset
@@ -872,6 +875,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                       max={1}
                       step={0.01}
                       value={activeLayer.transform.offsetX}
+                      onPointerDown={onTransformStart}
                       onChange={(e) =>
                         onUpdateLayerTransform(activeLayer.id, { offsetX: Number(e.target.value) })
                       }
@@ -891,6 +895,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                       max={1}
                       step={0.01}
                       value={activeLayer.transform.offsetY}
+                      onPointerDown={onTransformStart}
                       onChange={(e) =>
                         onUpdateLayerTransform(activeLayer.id, { offsetY: Number(e.target.value) })
                       }
@@ -910,6 +915,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                       max={3}
                       step={0.02}
                       value={activeLayer.transform.scale}
+                      onPointerDown={onTransformStart}
                       onChange={(e) =>
                         onUpdateLayerTransform(activeLayer.id, { scale: Number(e.target.value) })
                       }
@@ -929,6 +935,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                       max={180}
                       step={1}
                       value={activeLayer.transform.rotation}
+                      onPointerDown={onTransformStart}
                       onChange={(e) =>
                         onUpdateLayerTransform(activeLayer.id, {
                           rotation: Number(e.target.value),
