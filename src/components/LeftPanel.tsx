@@ -25,7 +25,6 @@ import {
   ChevronRight,
   RotateCcw,
   Image as ImageIcon,
-  KeyRound,
   Loader2,
 } from 'lucide-react';
 import {
@@ -70,10 +69,7 @@ interface LeftPanelProps {
   sampledColorHex: string | null;
   onReapplyColorRange: () => void;
 
-  // AI Refine Mask (Gemini)
-  geminiApiKey: string;
-  serverHasEnvKey: boolean;
-  onSaveGeminiApiKey: (key: string) => void;
+  // Local In-Browser AI Refine Mask (MediaPipe)
   onRefineMaskWithAI: () => void;
   aiRefining: boolean;
   aiStatus: { type: 'ok' | 'error'; text: string } | null;
@@ -151,9 +147,6 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   setColorRangeMode,
   sampledColorHex,
   onReapplyColorRange,
-  geminiApiKey,
-  serverHasEnvKey,
-  onSaveGeminiApiKey,
   onRefineMaskWithAI,
   aiRefining,
   aiStatus,
@@ -179,8 +172,6 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
 }) => {
   const [toneAutoOpen, setToneAutoOpen] = useState(false);
   const [transformOpen, setTransformOpen] = useState(false);
-  const [showKeyBox, setShowKeyBox] = useState(false);
-  const [keyDraft, setKeyDraft] = useState(geminiApiKey);
 
   const activeLayer = activeLayerId ? layers.find((l) => l.id === activeLayerId) : undefined;
 
@@ -207,14 +198,6 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
       Math.abs(activeLayer.transform.offsetY) > 0.001 ||
       Math.abs(activeLayer.transform.scale - 1) > 0.005 ||
       Math.abs(activeLayer.transform.rotation) > 0.5);
-
-  const handleRefineClick = () => {
-    if (!geminiApiKey.trim() && !serverHasEnvKey) {
-      setShowKeyBox(true);
-      return;
-    }
-    onRefineMaskWithAI();
-  };
 
   return (
     <aside className="side-panel">
@@ -550,54 +533,18 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
               </button>
             </div>
 
-            {/* Loose Lasso / Brush -> Refine Selection with Gemini AI (No Text Composer!) */}
+            {/* Loose Lasso / Brush -> Refine Selection Locally in Browser (100% Free, No API Key) */}
             <div className="ai-refine-row">
               <button
                 className="btn ai-btn"
-                onClick={handleRefineClick}
+                onClick={onRefineMaskWithAI}
                 disabled={aiRefining}
-                title="Loosely circle an object with Lasso/Brush, then click to refine hair & clothing edges with Gemini AI"
+                title="Loosely circle an object with Lasso/Brush, then click to snap the mask onto the object locally in your browser"
               >
                 {aiRefining ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                {aiRefining ? 'Refining Mask...' : 'Refine Selection with AI'}
-              </button>
-              <button
-                className={`btn icon-only ${showKeyBox ? 'active' : ''}`}
-                onClick={() => {
-                  setKeyDraft(geminiApiKey);
-                  setShowKeyBox((v) => !v);
-                }}
-                title={geminiApiKey ? 'Gemini API Key configured (click to edit)' : 'Set Gemini API Key'}
-              >
-                <KeyRound size={12} />
+                {aiRefining ? 'Refining Locally...' : 'Refine Selection with AI'}
               </button>
             </div>
-
-            {showKeyBox && (
-              <div className="ai-key-box">
-                <small>
-                  Enter your Google AI Studio Gemini API key (stored locally in your browser) to refine loose selections around hair &amp; clothing.
-                </small>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <input
-                    type="password"
-                    className="text-input"
-                    placeholder="AIza..."
-                    value={keyDraft}
-                    onChange={(e) => setKeyDraft(e.target.value)}
-                  />
-                  <button
-                    className="btn xs active"
-                    onClick={() => {
-                      onSaveGeminiApiKey(keyDraft);
-                      setShowKeyBox(false);
-                    }}
-                  >
-                    Save
-                  </button>
-                </div>
-              </div>
-            )}
 
             {aiStatus && (
               <div className={`ai-status-msg ${aiStatus.type === 'ok' ? 'ok' : ''}`}>

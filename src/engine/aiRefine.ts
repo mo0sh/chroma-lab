@@ -1,121 +1,151 @@
-const API_KEY_STORAGE = 'chromalab.geminiApiKey.v1';
+import {
+  FilesetResolver,
+  InteractiveSegmenterLegacy,
+  InteractiveSegmenterLegacyResult,
+} from '@mediapipe/tasks-vision';
 
-export function getStoredGeminiApiKey(): string {
-  try {
-    return localStorage.getItem(API_KEY_STORAGE) || '';
-  } catch {
-    return '';
+let segmenterPromise: Promise<InteractiveSegmenterLegacy> | null = null;
+
+async function getSegmenter(): Promise<InteractiveSegmenterLegacy> {
+  if (!segmenterPromise) {
+    segmenterPromise = (async () => {
+      const vision = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm'
+      );
+      return InteractiveSegmenterLegacy.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            'https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite',
+          delegate: 'GPU',
+        },
+        outputCategoryMask: false,
+        outputConfidenceMasks: true,
+      });
+    })().catch(() => {
+      segmenterPromise = (async () => {
+        const vision = await FilesetResolver.forVisionTasks(
+          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm'
+        );
+        return InteractiveSegmenterLegacy.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath:
+              'https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite',
+            delegate: 'CPU',
+          },
+          outputCategoryMask: false,
+          outputConfidenceMasks: true,
+        });
+      })().catch((cpuErr) => {
+        segmenterPromise = null;
+        throw cpuErr;
+      });
+      return segmenterPromise;
+    });
   }
-}
-
-export function setStoredGeminiApiKey(key: string): void {
-  try {
-    if (key.trim()) localStorage.setItem(API_KEY_STORAGE, key.trim());
-    else localStorage.removeItem(API_KEY_STORAGE);
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export async function checkServerHasEnvKey(): Promise<boolean> {
-  try {
-    const res = await fetch('/api/gemini-status');
-    if (!res.ok) return false;
-    const json = (await res.json()) as { hasEnvKey?: boolean };
-    return Boolean(json.hasEnvKey);
-  } catch {
-    return false;
-  }
-}
-
-function canvasHasNonZeroMask(maskCanvas: HTMLCanvasElement): boolean {
-  const ctx = maskCanvas.getContext('2d')!;
-  const data = ctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height).data;
-  for (let i = 0; i < data.length; i += 16) {
-    if (data[i] > 16) return true;
-  }
-  return false;
-}
-
-function renderScaledBase64(
-  source: HTMLImageElement | HTMLCanvasElement,
-  targetW: number,
-  targetH: number,
-  mime: 'image/jpeg' | 'image/png'
-): string {
-  const c = document.createElement('canvas');
-  c.width = targetW;
-  c.height = targetH;
-  c.getContext('2d')!.drawImage(source, 0, 0, targetW, targetH);
-  const dataUrl = c.toDataURL(mime, 0.9);
-  return dataUrl.split(',')[1] || '';
-}
-
-function loadImageFromBase64(base64: string, mimeType = 'image/png'): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = (err) => reject(err);
-    img.src = `data:${mimeType};base64,${base64}`;
-  });
+  return segmenterPromise;
 }
 
 /**
- * Calls the local Vite server middleware (`/api/refine-mask`) which invokes
- * `@google/genai` (`gemini-nano-banana-2.1`) server-side with zero browser CORS issues.
+ * Computes the normalized center-of-mass (0..1) of the user's loose painted mask.
  */
-export async function refineMaskWithGemini(
+function findMaskCentroid(maskCanvas: HTMLCanvasElement): { x: number; y: number } | null {
+  const w = maskCanvas.width;
+  const h = maskCanvas.height;
+  const data = maskCanvas.getContext('2d')!.getImageData(0, 0, w, h).data;
+
+  let sumX = 0;
+  let sumY = 0;
+  let weight = 0;
+
+  for (let y = 0; y < h; y += 2) {
+    for (let x = 0; x < w; x += 2) {
+      const val = data[(y * w + x) * 4];
+      if (val > 24) {
+        const wt = val / 255;
+        sumX += x * wt;
+        sumY += y * wt;
+        weight += wt;
+      }
+    }
+  }
+
+  if (weight < 1) return null;
+  return {
+    x: Math.max(0.01, Math.min(0.99, sumX / weight / w)),
+    y: Math.max(0.01, Math.min(0.99, sumY / weight / h)),
+  };
+}
+
+/**
+ * Runs Google MediaPipe Interactive Segmenter (`magic_touch.tflite`) 100% locally
+ * in the browser (free, zero API keys, zero server costs). Uses the centroid of the
+ * user's loose Lasso/Brush/Shape mask to snap onto the object's silhouette.
+ */
+export async function refineMaskInBrowser(
   baseSource: HTMLImageElement | HTMLCanvasElement,
-  maskCanvas: HTMLCanvasElement,
-  apiKey: string
+  maskCanvas: HTMLCanvasElement
 ): Promise<void> {
-  if (!canvasHasNonZeroMask(maskCanvas)) {
+  const centroid = findMaskCentroid(maskCanvas);
+  if (!centroid) {
     throw new Error('Draw a loose selection around an object with Lasso, Brush, or Shape first.');
   }
 
+  const segmenter = await getSegmenter();
+
   const maxSide = 1024;
   const scale = Math.min(1, maxSide / Math.max(maskCanvas.width, maskCanvas.height));
-  const sendW = Math.max(64, Math.round(maskCanvas.width * scale));
-  const sendH = Math.max(64, Math.round(maskCanvas.height * scale));
+  const sw = Math.max(64, Math.round(maskCanvas.width * scale));
+  const sh = Math.max(64, Math.round(maskCanvas.height * scale));
 
-  const photoBase64 = renderScaledBase64(baseSource, sendW, sendH, 'image/jpeg');
-  const maskBase64 = renderScaledBase64(maskCanvas, sendW, sendH, 'image/png');
+  const photoCanvas = document.createElement('canvas');
+  photoCanvas.width = sw;
+  photoCanvas.height = sh;
+  photoCanvas.getContext('2d')!.drawImage(baseSource, 0, 0, sw, sh);
 
-  const response = await fetch('/api/refine-mask', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      photoBase64,
-      maskBase64,
-      apiKey: apiKey.trim() || undefined,
-    }),
-  });
+  let errorMsg: string | null = null;
 
-  const payload = (await response.json().catch(() => ({}))) as {
-    data?: string;
-    mimeType?: string;
-    error?: string;
-  };
+  segmenter.segment(
+    photoCanvas,
+    { keypoint: { x: centroid.x, y: centroid.y } },
+    (result: InteractiveSegmenterLegacyResult) => {
+      const masks = result.confidenceMasks;
+      const fgMask = masks && masks.length > 1 ? masks[1] : masks?.[0];
+      if (!fgMask) {
+        errorMsg = 'Could not detect an object at that selection. Try circling the subject again.';
+        return;
+      }
 
-  if (!response.ok || !payload.data) {
-    throw new Error(payload.error || `AI refinement request failed (HTTP ${response.status}).`);
+      const mw = fgMask.width;
+      const mh = fgMask.height;
+      const floats = fgMask.getAsFloat32Array();
+      const isInvertedSingle = Boolean(masks && masks.length === 1);
+
+      const tmpMask = document.createElement('canvas');
+      tmpMask.width = mw;
+      tmpMask.height = mh;
+      const tctx = tmpMask.getContext('2d')!;
+      const outImg = tctx.createImageData(mw, mh);
+      const d = outImg.data;
+
+      for (let i = 0; i < floats.length; i++) {
+        let prob = isInvertedSingle ? 1 - floats[i] : floats[i];
+        prob = Math.max(0, Math.min(1, (prob - 0.18) / 0.64));
+        const v = Math.round(prob * 255);
+        const idx = i * 4;
+        d[idx] = v;
+        d[idx + 1] = v;
+        d[idx + 2] = v;
+        d[idx + 3] = 255;
+      }
+      tctx.putImageData(outImg, 0, 0);
+
+      const mctx = maskCanvas.getContext('2d')!;
+      mctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+      mctx.drawImage(tmpMask, 0, 0, maskCanvas.width, maskCanvas.height);
+    }
+  );
+
+  if (errorMsg) {
+    throw new Error(errorMsg);
   }
-
-  const refinedImg = await loadImageFromBase64(payload.data, payload.mimeType || 'image/png');
-
-  const ctx = maskCanvas.getContext('2d')!;
-  ctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
-  ctx.drawImage(refinedImg, 0, 0, maskCanvas.width, maskCanvas.height);
-
-  const imgData = ctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height);
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const lum = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-    const clean = lum < 12 ? 0 : lum > 242 ? 255 : lum;
-    d[i] = clean;
-    d[i + 1] = clean;
-    d[i + 2] = clean;
-    d[i + 3] = 255;
-  }
-  ctx.putImageData(imgData, 0, 0);
 }

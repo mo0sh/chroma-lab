@@ -56,12 +56,7 @@ import {
   saveProjectRecord,
   sourceToDataUrl,
 } from './storage/projectStore';
-import {
-  checkServerHasEnvKey,
-  getStoredGeminiApiKey,
-  refineMaskWithGemini,
-  setStoredGeminiApiKey,
-} from './engine/aiRefine';
+import { refineMaskInBrowser } from './engine/aiRefine';
 import { CanvasStage } from './components/CanvasStage';
 import { LeftPanel } from './components/LeftPanel';
 import { RightPanel } from './components/RightPanel';
@@ -219,15 +214,9 @@ export const App: React.FC = () => {
   const [hasCopiedMask, setHasCopiedMask] = useState(false);
   const [activeMaskEmpty, setActiveMaskEmpty] = useState(false);
 
-  // Gemini AI Mask Refinement state
-  const [geminiApiKey, setGeminiApiKey] = useState<string>(() => getStoredGeminiApiKey());
-  const [serverHasEnvKey, setServerHasEnvKey] = useState(false);
+  // Local In-Browser AI Mask Refinement state
   const [aiRefining, setAiRefining] = useState(false);
   const [aiStatus, setAiStatus] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
-
-  useEffect(() => {
-    checkServerHasEnvKey().then(setServerHasEnvKey);
-  }, []);
 
   // Refs for WebGL engine, mask canvases, paint canvases, clipboard, and undo
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -748,14 +737,6 @@ export const App: React.FC = () => {
     syncMaskToGpu(activeLayer.id);
   }, [activeLayer, baseImage.width, baseImage.height, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]);
 
-  const handleSaveGeminiApiKey = useCallback((key: string) => {
-    setGeminiApiKey(key.trim());
-    setStoredGeminiApiKey(key.trim());
-    setAiStatus(
-      key.trim() ? { type: 'ok', text: 'Gemini API key saved. Ready to refine masks!' } : null
-    );
-  }, []);
-
   const handleRefineMaskWithAI = useCallback(async () => {
     if (!activeLayer) return;
     const mc = ensureMaskCanvas(activeLayer.id, baseImage.width, baseImage.height);
@@ -763,19 +744,19 @@ export const App: React.FC = () => {
     setAiStatus(null);
     try {
       pushMaskUndo(activeLayer.id);
-      await refineMaskWithGemini(baseImage.source, mc, geminiApiKey);
+      await refineMaskInBrowser(baseImage.source, mc);
       setLayers((prev) =>
         prev.map((l) => (l.id === activeLayer.id ? { ...l, maskEnabled: true } : l))
       );
       syncMaskToGpu(activeLayer.id);
-      setAiStatus({ type: 'ok', text: 'Mask refined with Gemini AI! (Ctrl+Z to undo)' });
+      setAiStatus({ type: 'ok', text: 'Mask refined locally in browser! (Ctrl+Z to undo)' });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'AI refinement failed.';
+      const msg = err instanceof Error ? err.message : 'Local AI refinement failed.';
       setAiStatus({ type: 'error', text: msg });
     } finally {
       setAiRefining(false);
     }
-  }, [activeLayer, baseImage, geminiApiKey, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]);
+  }, [activeLayer, baseImage, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]);
 
   // Layer management
   const handleAddLayer = useCallback(() => {
@@ -1375,9 +1356,6 @@ export const App: React.FC = () => {
           setColorRangeMode={setColorRangeMode}
           sampledColorHex={sampledColor?.hex ?? null}
           onReapplyColorRange={handleReapplyColorRange}
-          geminiApiKey={geminiApiKey}
-          serverHasEnvKey={serverHasEnvKey}
-          onSaveGeminiApiKey={handleSaveGeminiApiKey}
           onRefineMaskWithAI={handleRefineMaskWithAI}
           aiRefining={aiRefining}
           aiStatus={aiStatus}
