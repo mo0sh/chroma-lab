@@ -22,17 +22,25 @@ import {
   DitherType,
   EffectLayer,
   EffectParams,
+  EyedropperTarget,
+  HalationMode,
   NoiseMode,
   PixelMode,
   Preset,
 } from '../types';
+import { ColorPickerControl } from './ColorPickerControl';
 
 interface RightPanelProps {
   layer: EffectLayer | undefined;
   baseTone: BaseToneParams;
   onUpdateBaseTone: (patch: Partial<BaseToneParams>) => void;
   presets: Preset[];
+  recentColors: string[];
+  onCommitRecentColor: (hex: string) => void;
+  eyedropperTarget: EyedropperTarget | null;
+  setEyedropperTarget: React.Dispatch<React.SetStateAction<EyedropperTarget | null>>;
   onUpdateEffects: (patch: Partial<EffectParams>) => void;
+  onUpdateSolidColor: (layerId: string, color: string) => void;
   onApplyPreset: (preset: Preset) => void;
   onSaveCustomPreset: (name: string) => void;
   onDeleteCustomPreset: (id: string) => void;
@@ -60,7 +68,12 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   baseTone,
   onUpdateBaseTone,
   presets,
+  recentColors,
+  onCommitRecentColor,
+  eyedropperTarget,
+  setEyedropperTarget,
   onUpdateEffects,
+  onUpdateSolidColor,
   onApplyPreset,
   onSaveCustomPreset,
   onDeleteCustomPreset,
@@ -315,6 +328,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       ditherType: DEFAULT_EFFECTS.ditherType,
       ditherStrength: DEFAULT_EFFECTS.ditherStrength,
       halation: DEFAULT_EFFECTS.halation,
+      halationMode: DEFAULT_EFFECTS.halationMode,
+      halationColor: DEFAULT_EFFECTS.halationColor,
       blurMode: DEFAULT_EFFECTS.blurMode,
       blurAmount: DEFAULT_EFFECTS.blurAmount,
       blurFocus: DEFAULT_EFFECTS.blurFocus,
@@ -348,6 +363,30 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
   return (
     <aside className="side-panel right">
+      {layer.kind === 'solid' && (
+        <div className="panel-section">
+          <div className="section-header" style={{ marginBottom: 8 }}>
+            <span className="section-title">Solid Color</span>
+          </div>
+          <ColorPickerControl
+            value={layer.solidColor ?? '#ff006e'}
+            onChange={(hex) => onUpdateSolidColor(layer.id, hex)}
+            onCommitColor={onCommitRecentColor}
+            recentColors={recentColors}
+            eyedropperActive={
+              eyedropperTarget?.kind === 'solid' && eyedropperTarget.layerId === layer.id
+            }
+            onToggleEyedropper={() =>
+              setEyedropperTarget((prev) =>
+                prev?.kind === 'solid' && prev.layerId === layer.id
+                  ? null
+                  : { kind: 'solid', layerId: layer.id }
+              )
+            }
+          />
+        </div>
+      )}
+
       {/* Collapsible Presets + Save Custom */}
       <div className="panel-section">
         <div
@@ -747,6 +786,51 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 onChange={(e) => onUpdateEffects({ halation: Number(e.target.value) })}
               />
             </div>
+
+            {(fx.halation ?? 0) > 0.005 && (
+              <>
+                <div className="control-row">
+                  <div className="control-label">
+                    <span>Halation Target</span>
+                  </div>
+                  <div className="segmented">
+                    {(
+                      [
+                        { id: 'object', label: 'Object + Spill' },
+                        { id: 'mask', label: 'Mask Halo' },
+                        { id: 'image', label: 'Full Image' },
+                      ] as Array<{ id: HalationMode; label: string }>
+                    ).map((hm) => (
+                      <button
+                        key={hm.id}
+                        className={(fx.halationMode ?? 'object') === hm.id ? 'active' : ''}
+                        onClick={() => onUpdateEffects({ halationMode: hm.id })}
+                      >
+                        {hm.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="control-row">
+                  <div className="control-label">
+                    <span>Halation Tint</span>
+                  </div>
+                  <ColorPickerControl
+                    value={fx.halationColor ?? '#ff3d1a'}
+                    onChange={(hex) => onUpdateEffects({ halationColor: hex })}
+                    onCommitColor={onCommitRecentColor}
+                    recentColors={recentColors}
+                    eyedropperActive={eyedropperTarget?.kind === 'halation'}
+                    onToggleEyedropper={() =>
+                      setEyedropperTarget((prev) =>
+                        prev?.kind === 'halation' ? null : { kind: 'halation' }
+                      )
+                    }
+                  />
+                </div>
+              </>
+            )}
 
             <div className="control-row">
               <div className="control-label">

@@ -27,9 +27,98 @@ export type NoiseMode = 'none' | 'film' | 'chroma' | 'perlin' | 'static';
 
 export type ShapeKind = 'rect' | 'ellipse' | 'triangle' | 'diamond' | 'trapezoid' | 'star';
 
-export type MaskTool = 'brush' | 'eraser' | 'shape' | 'lasso' | 'wand' | 'pen' | 'transform' | 'pan';
+export type MaskTool =
+  | 'brush'
+  | 'eraser'
+  | 'shape'
+  | 'lasso'
+  | 'bezier'
+  | 'gradient'
+  | 'wand'
+  | 'pen'
+  | 'transform'
+  | 'crop'
+  | 'pan';
 
-export type LayerKind = 'effect' | 'image' | 'paint';
+export type LayerKind = 'effect' | 'image' | 'paint' | 'solid';
+
+export type HalationMode = 'object' | 'mask' | 'image';
+export type MaskCombineOp = 'add' | 'subtract' | 'intersect';
+export type GradientMaskType = 'linear' | 'radial';
+export type LumaMaskMode = 'highlights' | 'midtones' | 'shadows';
+
+export interface BezierNode {
+  id: string;
+  x: number;    // normalized 0..1 of image width
+  y: number;    // normalized 0..1 of image height
+  inX: number;  // relative offset from (x, y) in normalized coords
+  inY: number;
+  outX: number;
+  outY: number;
+  smooth: boolean;
+}
+
+export interface MaskComponentBase {
+  id: string;
+  name: string;
+  op: MaskCombineOp;
+  enabled: boolean;
+  invert: boolean;
+  feather: number;  // 0..48 px
+  opacity: number;  // 0..1
+}
+
+export type MaskComponent =
+  | (MaskComponentBase & { kind: 'paint' })
+  | (MaskComponentBase & {
+      kind: 'luma';
+      mode: LumaMaskMode;
+      threshold: number; // 0..1
+      spread: number;    // 0.05..0.6
+    })
+  | (MaskComponentBase & {
+      kind: 'gradient';
+      gradientType: GradientMaskType;
+      startX: number;    // normalized 0..1
+      startY: number;
+      endX: number;
+      endY: number;
+      midpoint: number;  // 0.05..0.95 (falloff curve position)
+      reverse: boolean;
+    })
+  | (MaskComponentBase & {
+      kind: 'shape';
+      shapeKind: ShapeKind;
+      x0: number;        // normalized 0..1
+      y0: number;
+      x1: number;
+      y1: number;
+    })
+  | (MaskComponentBase & {
+      kind: 'bezier';
+      nodes: BezierNode[];
+      closed: boolean;
+    })
+  | (MaskComponentBase & {
+      kind: 'color';
+      r: number;
+      g: number;
+      b: number;
+      hex: string;
+      tolerance: number; // 0.04..0.85
+    });
+
+export interface CropRect {
+  x: number; // normalized 0..1
+  y: number;
+  w: number;
+  h: number;
+}
+
+export type EyedropperTarget =
+  | { kind: 'solid'; layerId: string }
+  | { kind: 'pen' }
+  | { kind: 'halation' };
 
 export interface LayerTransform {
   offsetX: number;  // normalized -1.5 to 1.5
@@ -74,6 +163,8 @@ export interface EffectParams {
   ditherType: DitherType;
   ditherStrength: number;
   halation: number;
+  halationMode: HalationMode;
+  halationColor: string;
   blurMode: BlurMode;
   blurAmount: number;
   blurFocus: number;
@@ -123,6 +214,8 @@ export interface EffectLayer {
   maskFeather: number;
   /** null = base image; for 'image' = uploaded asset id; for 'paint' = layer id */
   sourceImageId: string | null;
+  solidColor?: string;
+  maskStack?: MaskComponent[];
   transform: LayerTransform;
   effects: EffectParams;
 }
@@ -158,6 +251,8 @@ export interface SavedProjectRecord {
   layers: EffectLayer[];
   /** layerId -> PNG dataUrl of mask canvas */
   masks: Record<string, string>;
+  /** maskComponentId -> PNG dataUrl of paint mask component */
+  maskItemPaints?: Record<string, string>;
   /** layerId -> PNG dataUrl of paint canvas (for kind === 'paint') */
   paints: Record<string, string>;
   /** assetId -> { name, width, height, dataUrl } for uploaded PNG/SVG layer images */
@@ -170,6 +265,8 @@ export const DEFAULT_EFFECTS: EffectParams = {
   ditherType: 'bayer',
   ditherStrength: 0.65,
   halation: 0,
+  halationMode: 'object',
+  halationColor: '#ff3d1a',
   blurMode: 'none',
   blurAmount: 0.4,
   blurFocus: 0.5,

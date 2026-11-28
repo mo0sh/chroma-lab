@@ -1,6 +1,19 @@
 import React, { useRef, useState, useCallback, useEffect } from 'react';
-import { LayerTransform, MaskTool, ShapeKind } from '../types';
+import {
+  BezierNode,
+  CropRect,
+  LayerTransform,
+  MaskCombineOp,
+  MaskComponent,
+  MaskTool,
+  ShapeKind,
+} from '../types';
 import { getShapePolygonPoints } from '../engine/maskUtils';
+import {
+  insertBezierNodeOnSegment,
+  makeBezierNodeId,
+  toggleBezierNodeSmooth,
+} from '../engine/maskStack';
 
 interface Point {
   x: number;
@@ -16,6 +29,27 @@ interface GizmoDragState {
   startAngle: number;
 }
 
+type CropHandle = 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+interface CropDragState {
+  handle: CropHandle;
+  startPt: Point;
+  startCrop: CropRect;
+}
+
+interface GradientPinDragState {
+  pin: 'start' | 'end' | 'new';
+  startPt: Point;
+}
+
+interface BezierDragState {
+  mode: 'anchor' | 'in' | 'out' | 'new-handle';
+  nodeId: string;
+  breakSmooth: boolean;
+  workingNodes: BezierNode[];
+  closed: boolean;
+}
+
 interface CanvasStageProps {
   canvasRef: React.RefObject<HTMLCanvasElement>;
   imageWidth: number;
@@ -26,7 +60,9 @@ interface CanvasStageProps {
   setPan: React.Dispatch<React.SetStateAction<Point>>;
   tool: MaskTool;
   shapeKind: ShapeKind;
-  shapeSubtract: boolean;
+  shapeOp: MaskCombineOp;
+  gradientOp: MaskCombineOp;
+  bezierOp: MaskCombineOp;
   brushSize: number;
   penSize: number;
   penColor: string;
@@ -35,6 +71,33 @@ interface CanvasStageProps {
   splitX: number;
   setSplitX: (x: number) => void;
   spaceHeld: boolean;
+
+  // Eyedropper
+  eyedropperActive: boolean;
+  onSampleLiveColor: (pt: Point) => string | null;
+  onEyedropperPick: (pt: Point) => void;
+  onCancelEyedropper: () => void;
+  onCancelBezier: () => void;
+
+  // Crop
+  cropRect: CropRect;
+  cropAspect: number | null;
+  onChangeCropRect: (rect: CropRect) => void;
+  onApplyCrop: () => void;
+  onCancelCrop: () => void;
+
+  // Gradient
+  activeGradient: Extract<MaskComponent, { kind: 'gradient' }> | null;
+  onGradientDragStart: () => void;
+  onGradientUpdate: (patch: { startX?: number; startY?: number; endX?: number; endY?: number }) => void;
+  onCreateGradient: (startX: number, startY: number, endX: number, endY: number) => void;
+
+  // Bezier
+  activeBezier: Extract<MaskComponent, { kind: 'bezier' }> | null;
+  selectedBezierNodeId: string | null;
+  setSelectedBezierNodeId: (id: string | null) => void;
+  onBezierMutateStart: () => void;
+  onBezierUpdate: (nodes: BezierNode[], closed: boolean, createIfMissing?: boolean) => void;
 
   activeTransform: LayerTransform | null;
   activeLayerSourceSize: { width: number; height: number } | null;
@@ -66,6 +129,62 @@ function normalizeAngleDeg(deg: number): number {
   return a;
 }
 
+function opStrokeColor(op: MaskCombineOp): string {
+  if (op === 'subtract') return '#ff2a5f';
+  if (op === 'intersect') return '#ffbe0b';
+  return '#00f5d4';
+}
+
+function opFillColor(op: MaskCombineOp): string {
+  if (op === 'subtract') return 'rgba(255,42,95,0.18)';
+  if (op === 'intersect') return 'rgba(255,190,11,0.18)';
+  return 'rgba(0,245,212,0.18)';
+}
+
+function evalCubicPoint(
+  a: BezierNode,
+  b: BezierNode,
+  t: number,
+  w: number,
+  h: number
+): Point {
+  const mt = 1 - t;
+  const p0x = a.x * w;
+  const p0y = a.y * h;
+  const p1x = (a.x + a.outX) * w;
+  const p1y = (a.y + a.outY) * h;
+  const p2x = (b.x + b.inX) * w;
+  const p2y = (b.y + b.inY) * h;
+  const p3x = b.x * w;
+  const p3y = b.y * h;
+  return {
+    x: mt * mt * mt * p0x + 3 * mt * mt * t * p1x + 3 * mt * t * t * p2x + t * t * t * p3x,
+    y: mt * mt * mt * p0y + 3 * mt * mt * t * p1y + 3 * mt * t * t * p2y + t * t * t * p3y,
+  };
+}
+
+function findClosestTOnSegment(
+  a: BezierNode,
+  b: BezierNode,
+  pt: Point,
+  w: number,
+  h: number
+): number {
+  let bestT = 0.5;
+  let bestDist = Infinity;
+  const steps = 28;
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    const p = evalCubicPoint(a, b, t, w, h);
+    const d = Math.hypot(p.x - pt.x, p.y - pt.y);
+    if (d < bestDist) {
+      bestDist = d;
+      bestT = t;
+    }
+  }
+  return bestT;
+}
+
 export const CanvasStage: React.FC<CanvasStageProps> = ({
   canvasRef,
   imageWidth,
@@ -76,7 +195,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   setPan,
   tool,
   shapeKind,
-  shapeSubtract,
+  shapeOp,
+  gradientOp,
+  bezierOp,
   brushSize,
   penSize,
   penColor,
@@ -85,6 +206,25 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   splitX,
   setSplitX,
   spaceHeld,
+  eyedropperActive,
+  onSampleLiveColor,
+  onEyedropperPick,
+  onCancelEyedropper,
+  onCancelBezier,
+  cropRect,
+  cropAspect,
+  onChangeCropRect,
+  onApplyCrop,
+  onCancelCrop,
+  activeGradient,
+  onGradientDragStart,
+  onGradientUpdate,
+  onCreateGradient,
+  activeBezier,
+  selectedBezierNodeId,
+  setSelectedBezierNodeId,
+  onBezierMutateStart,
+  onBezierUpdate,
   activeTransform,
   activeLayerSourceSize,
   onTransformStart,
@@ -108,15 +248,25 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [isPanning, setIsPanning] = useState(false);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [liveHoverColor, setLiveHoverColor] = useState<string | null>(null);
 
   const lastPtRef = useRef<Point | null>(null);
   const gizmoDragRef = useRef<GizmoDragState | null>(null);
+  const cropDragRef = useRef<CropDragState | null>(null);
+  const gradDragRef = useRef<GradientPinDragState | null>(null);
+  const [gradDrawCurrent, setGradDrawCurrent] = useState<Point | null>(null);
+  const bezierDragRef = useRef<BezierDragState | null>(null);
   const panStartRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
   const shapeStartRef = useRef<Point | null>(null);
   const [shapeCurrent, setShapeCurrent] = useState<Point | null>(null);
   const [lassoPoints, setLassoPoints] = useState<Point[]>([]);
 
   const effectiveTool: MaskTool = spaceHeld ? 'pan' : tool;
+
+  useEffect(() => {
+    bezierDragRef.current = null;
+    setIsDragging(false);
+  }, [tool, activeBezier?.id]);
 
   const clientToImage = useCallback(
     (clientX: number, clientY: number): Point | null => {
@@ -229,6 +379,95 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     setIsDragging(true);
   };
 
+  const startCropDrag = (e: React.PointerEvent, handle: CropHandle) => {
+    if (!containerRef.current) return;
+    e.stopPropagation();
+    const pt = clientToImage(e.clientX, e.clientY);
+    if (!pt) return;
+    containerRef.current.setPointerCapture(e.pointerId);
+    cropDragRef.current = { handle, startPt: pt, startCrop: { ...cropRect } };
+    setIsDragging(true);
+  };
+
+  const startGradientPinDrag = (e: React.PointerEvent, pin: 'start' | 'end') => {
+    if (!containerRef.current || !activeGradient) return;
+    e.stopPropagation();
+    const pt = clientToImage(e.clientX, e.clientY);
+    if (!pt) return;
+    onGradientDragStart();
+    containerRef.current.setPointerCapture(e.pointerId);
+    gradDragRef.current = { pin, startPt: pt };
+    setIsDragging(true);
+  };
+
+  const startBezierHandleDrag = (
+    e: React.PointerEvent,
+    mode: 'anchor' | 'in' | 'out',
+    nodeId: string
+  ) => {
+    if (!containerRef.current || !activeBezier) return;
+    e.stopPropagation();
+    const pt = clientToImage(e.clientX, e.clientY);
+    if (!pt) return;
+
+    // Click first node while path is open & has >=3 points -> close path
+    if (
+      mode === 'anchor' &&
+      !activeBezier.closed &&
+      activeBezier.nodes.length >= 3 &&
+      activeBezier.nodes[0]?.id === nodeId
+    ) {
+      onBezierMutateStart();
+      onBezierUpdate(activeBezier.nodes, true, false);
+      setSelectedBezierNodeId(nodeId);
+      return;
+    }
+
+    onBezierMutateStart();
+    setSelectedBezierNodeId(nodeId);
+    containerRef.current.setPointerCapture(e.pointerId);
+    bezierDragRef.current = {
+      mode,
+      nodeId,
+      breakSmooth: e.altKey,
+      workingNodes: activeBezier.nodes,
+      closed: activeBezier.closed,
+    };
+    setIsDragging(true);
+  };
+
+  const handleBezierSegmentClick = (e: React.PointerEvent, segIdx: number) => {
+    if (!containerRef.current || !activeBezier) return;
+    e.stopPropagation();
+    const pt = clientToImage(e.clientX, e.clientY);
+    if (!pt) return;
+    const nextIdx = (segIdx + 1) % activeBezier.nodes.length;
+    const a = activeBezier.nodes[segIdx];
+    const b = activeBezier.nodes[nextIdx];
+    if (!a || !b) return;
+    const t = findClosestTOnSegment(a, b, pt, imageWidth, imageHeight);
+    onBezierMutateStart();
+    const { nodes: nextNodes, insertedId } = insertBezierNodeOnSegment(
+      activeBezier.nodes,
+      segIdx,
+      t,
+      activeBezier.closed
+    );
+    if (insertedId) {
+      setSelectedBezierNodeId(insertedId);
+      onBezierUpdate(nextNodes, activeBezier.closed, false);
+      containerRef.current.setPointerCapture(e.pointerId);
+      bezierDragRef.current = {
+        mode: 'anchor',
+        nodeId: insertedId,
+        breakSmooth: false,
+        workingNodes: nextNodes,
+        closed: activeBezier.closed,
+      };
+      setIsDragging(true);
+    }
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button === 1 || effectiveTool === 'pan') {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -239,6 +478,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
     const pt = clientToImage(e.clientX, e.clientY);
     if (!pt) return;
+
+    if (eyedropperActive && e.button === 0) {
+      if (pt.x >= 0 && pt.x <= imageWidth && pt.y >= 0 && pt.y <= imageHeight) {
+        onEyedropperPick(pt);
+      }
+      return;
+    }
 
     if (compareEnabled) {
       const splitPx = splitX * imageWidth;
@@ -258,6 +504,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       return;
     }
 
+    if (effectiveTool === 'crop') {
+      // Check if clicking inside crop box
+      const inBox =
+        pt.x >= cropRect.x * imageWidth &&
+        pt.x <= (cropRect.x + cropRect.w) * imageWidth &&
+        pt.y >= cropRect.y * imageHeight &&
+        pt.y <= (cropRect.y + cropRect.h) * imageHeight;
+      if (inBox) {
+        startCropDrag(e, 'move');
+      }
+      return;
+    }
+
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsDragging(true);
 
@@ -272,6 +531,47 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         startDist: 1,
         startAngle: 0,
       };
+    } else if (effectiveTool === 'gradient') {
+      gradDragRef.current = { pin: 'new', startPt: pt };
+      setGradDrawCurrent(pt);
+    } else if (effectiveTool === 'bezier') {
+      const nx = Math.max(0, Math.min(1, pt.x / imageWidth));
+      const ny = Math.max(0, Math.min(1, pt.y / imageHeight));
+      const newId = makeBezierNodeId();
+      const newNode: BezierNode = {
+        id: newId,
+        x: nx,
+        y: ny,
+        inX: 0,
+        inY: 0,
+        outX: 0,
+        outY: 0,
+        smooth: true,
+      };
+      if (!activeBezier || activeBezier.closed) {
+        const initNodes = [newNode];
+        setSelectedBezierNodeId(newId);
+        onBezierUpdate(initNodes, false, true);
+        bezierDragRef.current = {
+          mode: 'new-handle',
+          nodeId: newId,
+          breakSmooth: false,
+          workingNodes: initNodes,
+          closed: false,
+        };
+      } else {
+        const nextNodes = [...activeBezier.nodes, newNode];
+        onBezierMutateStart();
+        setSelectedBezierNodeId(newId);
+        onBezierUpdate(nextNodes, false, false);
+        bezierDragRef.current = {
+          mode: 'new-handle',
+          nodeId: newId,
+          breakSmooth: false,
+          workingNodes: nextNodes,
+          closed: false,
+        };
+      }
     } else if (effectiveTool === 'brush' || effectiveTool === 'eraser') {
       lastPtRef.current = pt;
       onStrokeStart(pt);
@@ -298,9 +598,16 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     const pt = clientToImage(e.clientX, e.clientY);
     setCursorPt(pt);
     if (pt) {
-      setIsOverCanvas(pt.x >= 0 && pt.x <= imageWidth && pt.y >= 0 && pt.y <= imageHeight);
+      const over = pt.x >= 0 && pt.x <= imageWidth && pt.y >= 0 && pt.y <= imageHeight;
+      setIsOverCanvas(over);
+      if (eyedropperActive && over) {
+        setLiveHoverColor(onSampleLiveColor(pt));
+      } else if (liveHoverColor !== null) {
+        setLiveHoverColor(null);
+      }
     } else {
       setIsOverCanvas(false);
+      if (liveHoverColor !== null) setLiveHoverColor(null);
     }
 
     if (isDraggingSplit && pt) {
@@ -309,6 +616,115 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
 
     if (!isDragging || !pt) return;
+
+    if (effectiveTool === 'crop' && cropDragRef.current) {
+      const cd = cropDragRef.current;
+      const sc = cd.startCrop;
+      const minW = Math.min(0.4, 40 / Math.max(imageWidth, 1));
+      const minH = Math.min(0.4, 40 / Math.max(imageHeight, 1));
+      const dx = (pt.x - cd.startPt.x) / imageWidth;
+      const dy = (pt.y - cd.startPt.y) / imageHeight;
+
+      if (cd.handle === 'move') {
+        const nx = Math.max(0, Math.min(1 - sc.w, sc.x + dx));
+        const ny = Math.max(0, Math.min(1 - sc.h, sc.y + dy));
+        onChangeCropRect({ x: nx, y: ny, w: sc.w, h: sc.h });
+        return;
+      }
+
+      let left = sc.x;
+      let top = sc.y;
+      let right = sc.x + sc.w;
+      let bottom = sc.y + sc.h;
+
+      if (cd.handle.includes('w')) left = Math.max(0, Math.min(right - minW, sc.x + dx));
+      if (cd.handle.includes('e')) right = Math.min(1, Math.max(left + minW, sc.x + sc.w + dx));
+      if (cd.handle.includes('n')) top = Math.max(0, Math.min(bottom - minH, sc.y + dy));
+      if (cd.handle.includes('s')) bottom = Math.min(1, Math.max(top + minH, sc.y + sc.h + dy));
+
+      if (cropAspect && cropAspect > 0) {
+        const curPxW = (right - left) * imageWidth;
+        const curPxH = (bottom - top) * imageHeight;
+        let targetPxH = curPxW / cropAspect;
+        let targetH = targetPxH / imageHeight;
+        if (cd.handle === 'n' || cd.handle === 's') {
+          const targetPxW = curPxH * cropAspect;
+          const targetW = targetPxW / imageWidth;
+          const midX = (left + right) / 2;
+          left = Math.max(0, midX - targetW / 2);
+          right = Math.min(1, left + targetW);
+          if (right - left < targetW) left = Math.max(0, right - targetW);
+          const fixedH = ((right - left) * imageWidth) / cropAspect / imageHeight;
+          if (cd.handle === 'n') top = bottom - fixedH;
+          else bottom = top + fixedH;
+        } else {
+          if (cd.handle.includes('n')) {
+            if (bottom - targetH < 0) {
+              targetH = bottom;
+              const adjW = (targetH * imageHeight * cropAspect) / imageWidth;
+              if (cd.handle.includes('w')) left = right - adjW;
+              else right = left + adjW;
+            }
+            top = bottom - targetH;
+          } else {
+            if (top + targetH > 1) {
+              targetH = 1 - top;
+              const adjW = (targetH * imageHeight * cropAspect) / imageWidth;
+              if (cd.handle.includes('w')) left = right - adjW;
+              else right = left + adjW;
+            }
+            bottom = top + targetH;
+          }
+        }
+      }
+
+      onChangeCropRect({
+        x: Math.max(0, left),
+        y: Math.max(0, top),
+        w: Math.max(minW, right - left),
+        h: Math.max(minH, bottom - top),
+      });
+      return;
+    }
+
+    if (effectiveTool === 'gradient' && gradDragRef.current) {
+      const nx = Math.max(0, Math.min(1, pt.x / imageWidth));
+      const ny = Math.max(0, Math.min(1, pt.y / imageHeight));
+      if (gradDragRef.current.pin === 'start') {
+        onGradientUpdate({ startX: nx, startY: ny });
+      } else if (gradDragRef.current.pin === 'end') {
+        onGradientUpdate({ endX: nx, endY: ny });
+      } else {
+        setGradDrawCurrent(pt);
+      }
+      return;
+    }
+
+    if (effectiveTool === 'bezier' && bezierDragRef.current) {
+      const bd = bezierDragRef.current;
+      const nx = pt.x / imageWidth;
+      const ny = pt.y / imageHeight;
+      const nextNodes = bd.workingNodes.map((nd) => {
+        if (nd.id !== bd.nodeId) return nd;
+        if (bd.mode === 'anchor') {
+          return { ...nd, x: nx, y: ny };
+        }
+        const dx = nx - nd.x;
+        const dy = ny - nd.y;
+        const shouldMirror = nd.smooth && !bd.breakSmooth && !e.altKey;
+        if (bd.mode === 'out' || bd.mode === 'new-handle') {
+          return shouldMirror
+            ? { ...nd, outX: dx, outY: dy, inX: -dx, inY: -dy }
+            : { ...nd, outX: dx, outY: dy };
+        }
+        return shouldMirror
+          ? { ...nd, inX: dx, inY: dy, outX: -dx, outY: -dy }
+          : { ...nd, inX: dx, inY: dy };
+      });
+      bd.workingNodes = nextNodes;
+      onBezierUpdate(nextNodes, bd.closed, false);
+      return;
+    }
 
     if (effectiveTool === 'transform' && gizmoDragRef.current) {
       const g = gizmoDragRef.current;
@@ -397,7 +813,26 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     if (!isDragging) return;
     setIsDragging(false);
 
-    if (effectiveTool === 'transform') {
+    if (effectiveTool === 'crop') {
+      cropDragRef.current = null;
+    } else if (effectiveTool === 'gradient') {
+      if (gradDragRef.current?.pin === 'new' && gradDrawCurrent) {
+        const sp = gradDragRef.current.startPt;
+        const dist = Math.hypot(gradDrawCurrent.x - sp.x, gradDrawCurrent.y - sp.y);
+        if (dist > 10) {
+          onCreateGradient(
+            Math.max(0, Math.min(1, sp.x / imageWidth)),
+            Math.max(0, Math.min(1, sp.y / imageHeight)),
+            Math.max(0, Math.min(1, gradDrawCurrent.x / imageWidth)),
+            Math.max(0, Math.min(1, gradDrawCurrent.y / imageHeight))
+          );
+        }
+      }
+      gradDragRef.current = null;
+      setGradDrawCurrent(null);
+    } else if (effectiveTool === 'bezier') {
+      bezierDragRef.current = null;
+    } else if (effectiveTool === 'transform') {
       gizmoDragRef.current = null;
     } else if (effectiveTool === 'brush' || effectiveTool === 'eraser') {
       onStrokeEnd();
@@ -427,18 +862,20 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     effectiveTool === 'brush' || effectiveTool === 'eraser' || effectiveTool === 'pen';
 
   const canvasCursor =
-    isPanning || effectiveTool === 'pan'
-      ? isPanning
-        ? 'grabbing'
-        : 'grab'
-      : effectiveTool === 'transform'
-        ? 'move'
-        : usesCustomRing
-          ? 'none'
-          : 'crosshair';
+    eyedropperActive
+      ? 'crosshair'
+      : isPanning || effectiveTool === 'pan'
+        ? isPanning
+          ? 'grabbing'
+          : 'grab'
+        : effectiveTool === 'transform'
+          ? 'move'
+          : usesCustomRing
+            ? 'none'
+            : 'crosshair';
 
-  const shapeStroke = shapeSubtract ? '#ff2a5f' : '#00f5d4';
-  const shapeFill = shapeSubtract ? 'rgba(255,42,95,0.18)' : 'rgba(0,245,212,0.18)';
+  const shapeStroke = opStrokeColor(shapeOp);
+  const shapeFill = opFillColor(shapeOp);
 
   const shapePreviewPts =
     effectiveTool === 'shape' && shapeKind !== 'ellipse' && shapeStartRef.current && shapeCurrent
@@ -457,6 +894,43 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       : null;
   const invZ = 1 / Math.max(zoom, 0.25);
 
+  // Build Bezier SVG path string & segment subpaths
+  let bezierSvgPath = '';
+  const bezierSegments: Array<{ idx: number; d: string }> = [];
+  if (effectiveTool === 'bezier' && activeBezier && activeBezier.nodes.length >= 1) {
+    const nds = activeBezier.nodes;
+    bezierSvgPath = `M ${nds[0].x * imageWidth} ${nds[0].y * imageHeight}`;
+    for (let i = 0; i < nds.length; i++) {
+      if (i === nds.length - 1 && !activeBezier.closed) break;
+      const a = nds[i];
+      const b = nds[(i + 1) % nds.length];
+      const segCmd = `C ${(a.x + a.outX) * imageWidth} ${(a.y + a.outY) * imageHeight}, ${(b.x + b.inX) * imageWidth} ${(b.y + b.inY) * imageHeight}, ${b.x * imageWidth} ${b.y * imageHeight}`;
+      bezierSvgPath += ` ${segCmd}`;
+      bezierSegments.push({
+        idx: i,
+        d: `M ${a.x * imageWidth} ${a.y * imageHeight} ${segCmd}`,
+      });
+    }
+    if (activeBezier.closed) {
+      bezierSvgPath += ' Z';
+    }
+  }
+
+  const cx = cropRect.x * imageWidth;
+  const cy = cropRect.y * imageHeight;
+  const cw = cropRect.w * imageWidth;
+  const ch = cropRect.h * imageHeight;
+  const cropHandles: Array<{ id: CropHandle; x: number; y: number; cursor: string }> = [
+    { id: 'nw', x: cx, y: cy, cursor: 'nwse-resize' },
+    { id: 'n', x: cx + cw / 2, y: cy, cursor: 'ns-resize' },
+    { id: 'ne', x: cx + cw, y: cy, cursor: 'nesw-resize' },
+    { id: 'e', x: cx + cw, y: cy + ch / 2, cursor: 'ew-resize' },
+    { id: 'se', x: cx + cw, y: cy + ch, cursor: 'nwse-resize' },
+    { id: 's', x: cx + cw / 2, y: cy + ch, cursor: 'ns-resize' },
+    { id: 'sw', x: cx, y: cy + ch, cursor: 'nesw-resize' },
+    { id: 'w', x: cx, y: cy + ch / 2, cursor: 'ew-resize' },
+  ];
+
   return (
     <div
       ref={containerRef}
@@ -465,9 +939,11 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
       onPointerLeave={() => {
         setCursorPt(null);
         setIsOverCanvas(false);
+        setLiveHoverColor(null);
       }}
       onDragOver={(e) => {
         e.preventDefault();
@@ -566,6 +1042,326 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               strokeWidth={2 * invZ}
               strokeDasharray={`${6 / zoom} ${4 / zoom}`}
             />
+          )}
+
+          {/* Live Gradient Mask Overlay (Draggable Start/End Pins & New Drag Preview) */}
+          {effectiveTool === 'gradient' && activeGradient && (
+            <g className="gradient-overlay">
+              {(() => {
+                const sx = activeGradient.startX * imageWidth;
+                const sy = activeGradient.startY * imageHeight;
+                const ex = activeGradient.endX * imageWidth;
+                const ey = activeGradient.endY * imageHeight;
+                const mx = sx + (ex - sx) * activeGradient.midpoint;
+                const my = sy + (ey - sy) * activeGradient.midpoint;
+                const gStroke = opStrokeColor(activeGradient.op);
+                const radDist = Math.hypot(ex - sx, ey - sy);
+                return (
+                  <>
+                    {activeGradient.gradientType === 'radial' && (
+                      <circle
+                        cx={sx}
+                        cy={sy}
+                        r={Math.max(4, radDist)}
+                        fill="none"
+                        stroke={gStroke}
+                        strokeWidth={1.4 * invZ}
+                        strokeDasharray={`${6 * invZ} ${5 * invZ}`}
+                        opacity={0.7}
+                      />
+                    )}
+                    <line
+                      x1={sx}
+                      y1={sy}
+                      x2={ex}
+                      y2={ey}
+                      stroke={gStroke}
+                      strokeWidth={2 * invZ}
+                      strokeDasharray={`${5 * invZ} ${4 * invZ}`}
+                    />
+                    <circle
+                      cx={mx}
+                      cy={my}
+                      r={4.5 * invZ}
+                      fill="#ffbe0b"
+                      stroke="#090a0e"
+                      strokeWidth={1.2 * invZ}
+                    />
+                    <g
+                      style={{ pointerEvents: 'auto', cursor: 'grab' }}
+                      onPointerDown={(e) => startGradientPinDrag(e, 'start')}
+                    >
+                      <title>Drag Gradient Start (White / Center)</title>
+                      <circle cx={sx} cy={sy} r={14 * invZ} fill="transparent" />
+                      <circle
+                        cx={sx}
+                        cy={sy}
+                        r={7.5 * invZ}
+                        fill="#ffffff"
+                        stroke={gStroke}
+                        strokeWidth={2.2 * invZ}
+                      />
+                    </g>
+                    <g
+                      style={{ pointerEvents: 'auto', cursor: 'grab' }}
+                      onPointerDown={(e) => startGradientPinDrag(e, 'end')}
+                    >
+                      <title>Drag Gradient End (Fade Out / Edge)</title>
+                      <circle cx={ex} cy={ey} r={14 * invZ} fill="transparent" />
+                      <circle
+                        cx={ex}
+                        cy={ey}
+                        r={7.5 * invZ}
+                        fill="#0b0d14"
+                        stroke={gStroke}
+                        strokeWidth={2.2 * invZ}
+                      />
+                    </g>
+                  </>
+                );
+              })()}
+            </g>
+          )}
+
+          {effectiveTool === 'gradient' && gradDragRef.current?.pin === 'new' && gradDrawCurrent && (
+            <line
+              x1={gradDragRef.current.startPt.x}
+              y1={gradDragRef.current.startPt.y}
+              x2={gradDrawCurrent.x}
+              y2={gradDrawCurrent.y}
+              stroke={opStrokeColor(gradientOp)}
+              strokeWidth={2.2 * invZ}
+              strokeDasharray={`${5 * invZ} ${4 * invZ}`}
+            />
+          )}
+
+          {/* Interactive Bezier Curve Mask Editor */}
+          {effectiveTool === 'bezier' && activeBezier && (
+            <g className="bezier-overlay">
+              {(() => {
+                const bStroke = opStrokeColor(activeBezier.op ?? bezierOp);
+                const bFill = opFillColor(activeBezier.op ?? bezierOp);
+                const nds = activeBezier.nodes;
+                const lastNd = nds[nds.length - 1];
+                return (
+                  <>
+                    {bezierSvgPath && (
+                      <path
+                        d={bezierSvgPath}
+                        fill={activeBezier.closed ? bFill : 'none'}
+                        stroke={bStroke}
+                        strokeWidth={2 * invZ}
+                        strokeDasharray={activeBezier.closed ? undefined : `${6 * invZ} ${4 * invZ}`}
+                      />
+                    )}
+                    {/* Rubber-band preview to cursor when path is open */}
+                    {!activeBezier.closed && lastNd && cursorPt && (
+                      <line
+                        x1={lastNd.x * imageWidth}
+                        y1={lastNd.y * imageHeight}
+                        x2={cursorPt.x}
+                        y2={cursorPt.y}
+                        stroke={bStroke}
+                        strokeWidth={1.2 * invZ}
+                        strokeDasharray={`${4 * invZ} ${4 * invZ}`}
+                        opacity={0.55}
+                      />
+                    )}
+                    {/* Clickable segment hit targets to insert new curve nodes */}
+                    {bezierSegments.map((seg) => (
+                      <path
+                        key={seg.idx}
+                        d={seg.d}
+                        fill="none"
+                        stroke="transparent"
+                        strokeWidth={14 * invZ}
+                        style={{ pointerEvents: 'stroke', cursor: 'copy' }}
+                        onPointerDown={(e) => handleBezierSegmentClick(e, seg.idx)}
+                      />
+                    ))}
+                    {/* Tangent Handles & Anchor Nodes */}
+                    {nds.map((nd, idx) => {
+                      const ax = nd.x * imageWidth;
+                      const ay = nd.y * imageHeight;
+                      const inX = (nd.x + nd.inX) * imageWidth;
+                      const inY = (nd.y + nd.inY) * imageHeight;
+                      const outX = (nd.x + nd.outX) * imageWidth;
+                      const outY = (nd.y + nd.outY) * imageHeight;
+                      const isSel = nd.id === selectedBezierNodeId;
+                      const showHandles =
+                        isSel ||
+                        Math.hypot(nd.inX, nd.inY) > 0.002 ||
+                        Math.hypot(nd.outX, nd.outY) > 0.002;
+                      const isFirstCloseTarget =
+                        !activeBezier.closed && nds.length >= 3 && idx === 0;
+                      const sz = 9 * invZ;
+
+                      return (
+                        <g key={nd.id}>
+                          {showHandles && Math.hypot(nd.inX, nd.inY) > 0.001 && (
+                            <>
+                              <line
+                                x1={ax}
+                                y1={ay}
+                                x2={inX}
+                                y2={inY}
+                                stroke="#ffbe0b"
+                                strokeWidth={1.3 * invZ}
+                                opacity={0.85}
+                              />
+                              <g
+                                style={{ pointerEvents: 'auto', cursor: 'grab' }}
+                                onPointerDown={(e) => startBezierHandleDrag(e, 'in', nd.id)}
+                              >
+                                <title>Drag In-Handle (Alt to break symmetry)</title>
+                                <circle cx={inX} cy={inY} r={12 * invZ} fill="transparent" />
+                                <circle
+                                  cx={inX}
+                                  cy={inY}
+                                  r={4.5 * invZ}
+                                  fill="#ffbe0b"
+                                  stroke="#090a0e"
+                                  strokeWidth={1.4 * invZ}
+                                />
+                              </g>
+                            </>
+                          )}
+                          {showHandles && Math.hypot(nd.outX, nd.outY) > 0.001 && (
+                            <>
+                              <line
+                                x1={ax}
+                                y1={ay}
+                                x2={outX}
+                                y2={outY}
+                                stroke="#ffbe0b"
+                                strokeWidth={1.3 * invZ}
+                                opacity={0.85}
+                              />
+                              <g
+                                style={{ pointerEvents: 'auto', cursor: 'grab' }}
+                                onPointerDown={(e) => startBezierHandleDrag(e, 'out', nd.id)}
+                              >
+                                <title>Drag Out-Handle (Alt to break symmetry)</title>
+                                <circle cx={outX} cy={outY} r={12 * invZ} fill="transparent" />
+                                <circle
+                                  cx={outX}
+                                  cy={outY}
+                                  r={4.5 * invZ}
+                                  fill="#ffbe0b"
+                                  stroke="#090a0e"
+                                  strokeWidth={1.4 * invZ}
+                                />
+                              </g>
+                            </>
+                          )}
+                          {isFirstCloseTarget && (
+                            <circle
+                              cx={ax}
+                              cy={ay}
+                              r={10 * invZ}
+                              fill="none"
+                              stroke="#00f5d4"
+                              strokeWidth={1.6 * invZ}
+                              opacity={0.75}
+                            />
+                          )}
+                          <g
+                            style={{ pointerEvents: 'auto', cursor: 'move' }}
+                            onPointerDown={(e) => startBezierHandleDrag(e, 'anchor', nd.id)}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              onBezierMutateStart();
+                              const toggled = toggleBezierNodeSmooth(
+                                activeBezier.nodes,
+                                nd.id,
+                                activeBezier.closed
+                              );
+                              onBezierUpdate(toggled, activeBezier.closed, false);
+                            }}
+                          >
+                            <title>
+                              {isFirstCloseTarget
+                                ? 'Click to Close Path'
+                                : 'Drag anchor · Double-click to toggle Smooth/Corner'}
+                            </title>
+                            <circle cx={ax} cy={ay} r={13 * invZ} fill="transparent" />
+                            {nd.smooth ? (
+                              <circle
+                                cx={ax}
+                                cy={ay}
+                                r={5.2 * invZ}
+                                fill={isSel ? bStroke : '#0b0d14'}
+                                stroke={isSel ? '#ffffff' : bStroke}
+                                strokeWidth={2 * invZ}
+                              />
+                            ) : (
+                              <rect
+                                x={ax - sz / 2}
+                                y={ay - sz / 2}
+                                width={sz}
+                                height={sz}
+                                fill={isSel ? bStroke : '#0b0d14'}
+                                stroke={isSel ? '#ffffff' : bStroke}
+                                strokeWidth={2 * invZ}
+                              />
+                            )}
+                          </g>
+                        </g>
+                      );
+                    })}
+                  </>
+                );
+              })()}
+            </g>
+          )}
+
+          {/* Interactive 8-Handle Crop Box Overlay */}
+          {effectiveTool === 'crop' && (
+            <g className="crop-overlay">
+              <path
+                fillRule="evenodd"
+                d={`M 0 0 H ${imageWidth} V ${imageHeight} H 0 Z M ${cx} ${cy} H ${cx + cw} V ${cy + ch} H ${cx} Z`}
+                fill="rgba(5, 6, 10, 0.68)"
+              />
+              <rect
+                x={cx}
+                y={cy}
+                width={cw}
+                height={ch}
+                fill="transparent"
+                stroke="#00f5d4"
+                strokeWidth={2 * invZ}
+                style={{ pointerEvents: 'auto', cursor: 'move' }}
+                onPointerDown={(e) => startCropDrag(e, 'move')}
+              />
+              {/* Rule of Thirds Grid */}
+              <line x1={cx + cw / 3} y1={cy} x2={cx + cw / 3} y2={cy + ch} stroke="rgba(255,255,255,0.28)" strokeWidth={1 * invZ} />
+              <line x1={cx + (cw * 2) / 3} y1={cy} x2={cx + (cw * 2) / 3} y2={cy + ch} stroke="rgba(255,255,255,0.28)" strokeWidth={1 * invZ} />
+              <line x1={cx} y1={cy + ch / 3} x2={cx + cw} y2={cy + ch / 3} stroke="rgba(255,255,255,0.28)" strokeWidth={1 * invZ} />
+              <line x1={cx} y1={cy + (ch * 2) / 3} x2={cx + cw} y2={cy + (ch * 2) / 3} stroke="rgba(255,255,255,0.28)" strokeWidth={1 * invZ} />
+              {cropHandles.map((h) => {
+                const hs = 10 * invZ;
+                return (
+                  <g
+                    key={h.id}
+                    style={{ pointerEvents: 'auto', cursor: h.cursor }}
+                    onPointerDown={(e) => startCropDrag(e, h.id)}
+                  >
+                    <circle cx={h.x} cy={h.y} r={14 * invZ} fill="transparent" />
+                    <rect
+                      x={h.x - hs / 2}
+                      y={h.y - hs / 2}
+                      width={hs}
+                      height={hs}
+                      rx={1.5 * invZ}
+                      fill="#00f5d4"
+                      stroke="#06080d"
+                      strokeWidth={1.6 * invZ}
+                    />
+                  </g>
+                );
+              })}
+            </g>
           )}
 
           {/* Interactive Transform Gizmo (Corner Scale Nodes, Rotate Handle & Movable Center Pivot) */}
@@ -689,10 +1485,99 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
               </text>
             </g>
           )}
+
+          {/* Live Eyedropper Loupe */}
+          {eyedropperActive && cursorPt && isOverCanvas && liveHoverColor && (
+            <g transform={`translate(${cursorPt.x}, ${cursorPt.y})`}>
+              <circle
+                r={8 * invZ}
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth={2 * invZ}
+              />
+              <circle
+                cx={18 * invZ}
+                cy={-18 * invZ}
+                r={11 * invZ}
+                fill={liveHoverColor}
+                stroke="#ffffff"
+                strokeWidth={2 * invZ}
+              />
+              <rect
+                x={32 * invZ}
+                y={-27 * invZ}
+                width={58 * invZ}
+                height={18 * invZ}
+                rx={4 * invZ}
+                fill="rgba(9, 10, 14, 0.9)"
+                stroke="rgba(255,255,255,0.22)"
+                strokeWidth={1 * invZ}
+              />
+              <text
+                x={61 * invZ}
+                y={-18 * invZ}
+                textAnchor="middle"
+                dominantBaseline="central"
+                fill="#eef1f7"
+                fontSize={9.5 * invZ}
+                fontFamily="monospace"
+              >
+                {liveHoverColor.toUpperCase()}
+              </text>
+            </g>
+          )}
         </svg>
       </div>
 
-      {showEmptyMaskBanner && (
+      {eyedropperActive && (
+        <div
+          className="empty-mask-banner eyedropper-banner"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <span>Eyedropper — click any pixel on the image to capture its color</span>
+          <button className="btn xs" onClick={onCancelEyedropper}>
+            Cancel (Esc)
+          </button>
+        </div>
+      )}
+
+      {!eyedropperActive && effectiveTool === 'bezier' && activeBezier && !activeBezier.closed && (
+        <div className="crop-action-bar" onPointerDown={(e) => e.stopPropagation()}>
+          <span className="control-val">
+            Bezier path: {activeBezier.nodes.length} pt{activeBezier.nodes.length === 1 ? '' : 's'}
+          </span>
+          {activeBezier.nodes.length >= 3 && (
+            <button
+              className="btn xs active"
+              onClick={() => {
+                onBezierMutateStart();
+                onBezierUpdate(activeBezier.nodes, true, false);
+              }}
+            >
+              Close Path (Enter)
+            </button>
+          )}
+          <button className="btn xs" onClick={onCancelBezier}>
+            Cancel (Esc)
+          </button>
+        </div>
+      )}
+
+      {!eyedropperActive && effectiveTool === 'crop' && (
+        <div className="crop-action-bar" onPointerDown={(e) => e.stopPropagation()}>
+          <span className="control-val">
+            Crop: {Math.round(cropRect.w * imageWidth)} × {Math.round(cropRect.h * imageHeight)}px
+          </span>
+          <button className="btn xs" onClick={onCancelCrop}>
+            Cancel
+          </button>
+          <button className="btn xs primary" onClick={onApplyCrop}>
+            Apply Crop
+          </button>
+        </div>
+      )}
+
+      {showEmptyMaskBanner && effectiveTool !== 'crop' && !eyedropperActive && !(effectiveTool === 'bezier' && activeBezier && !activeBezier.closed) && (
         <div className="empty-mask-banner" onPointerDown={(e) => e.stopPropagation()}>
           <span>Mask is empty — paint with Brush/Lasso to reveal effects, or</span>
           <button
@@ -720,7 +1605,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           {effectiveTool === 'pen' ? ` (${penSize}px)` : ''}
         </span>
         <span>•</span>
-        <span>X: Brush/Eraser · P: Pen · S: Shape · V: Transform · G: Outline</span>
+        <span>N: Bezier · D: Grad · C: Crop · V: Transform · G: Outline</span>
       </div>
     </div>
   );

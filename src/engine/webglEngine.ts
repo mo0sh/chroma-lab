@@ -5,6 +5,7 @@ import {
   ChannelSource,
   DitherType,
   EffectLayer,
+  HalationMode,
   NoiseMode,
   PixelMode,
 } from '../types';
@@ -96,12 +97,16 @@ uniform vec2 u_pivot;
 uniform float u_scale;
 uniform float u_rotation;
 uniform int u_hasOwnSource;
+uniform int u_isSolid;
+uniform vec3 u_solidColor;
 
 uniform int u_pixelMode;
 uniform float u_pixelSize;
 uniform int u_ditherType;
 uniform float u_ditherStrength;
 uniform float u_halation;
+uniform int u_halationMode;
+uniform vec3 u_halationColor;
 uniform int u_blurMode;
 uniform float u_blurAmount;
 uniform float u_blurFocus;
@@ -281,11 +286,22 @@ vec4 sampleSourceSafe(vec2 uv) {
   return texture(u_sourceTex, uv);
 }
 
+vec4 sampleLayerSource(vec2 canvasUv) {
+  vec2 srcUv = transformToSourceUv(canvasUv);
+  if (srcUv.x < 0.0 || srcUv.x > 1.0 || srcUv.y < 0.0 || srcUv.y > 1.0) {
+    return vec4(0.0);
+  }
+  if (u_isSolid == 1) {
+    return vec4(u_solidColor, 1.0);
+  }
+  return texture(u_sourceTex, srcUv);
+}
+
 // Sample transformed source with optional Blur / Blur Gradient (Uniform, Linear Tilt-Shift, Radial)
 vec4 sampleWithBlur(vec2 canvasUv) {
-  vec2 baseSrcUv = transformToSourceUv(canvasUv);
+  vec4 baseSample = sampleLayerSource(canvasUv);
   if (u_blurMode == 0 || u_blurAmount <= 0.005) {
-    return sampleSourceSafe(baseSrcUv);
+    return baseSample;
   }
 
   float blurFactor = 1.0;
@@ -300,11 +316,11 @@ vec4 sampleWithBlur(vec2 canvasUv) {
 
   float radiusPx = u_blurAmount * 22.0 * blurFactor;
   if (radiusPx < 0.4) {
-    return sampleSourceSafe(baseSrcUv);
+    return baseSample;
   }
 
   vec2 stepUv = vec2(radiusPx) / u_resolution;
-  vec4 acc = sampleSourceSafe(baseSrcUv) * 0.20;
+  vec4 acc = baseSample * 0.20;
   const vec2 dirs[8] = vec2[8](
     vec2( 1.0,  0.0), vec2(-1.0,  0.0),
     vec2( 0.0,  1.0), vec2( 0.0, -1.0),
@@ -312,8 +328,8 @@ vec4 sampleWithBlur(vec2 canvasUv) {
     vec2( 0.707, -0.707), vec2(-0.707, -0.707)
   );
   for (int i = 0; i < 8; i++) {
-    acc += sampleSourceSafe(transformToSourceUv(canvasUv + dirs[i] * stepUv * 0.5)) * 0.06;
-    acc += sampleSourceSafe(transformToSourceUv(canvasUv + dirs[i] * stepUv * 1.0)) * 0.04;
+    acc += sampleLayerSource(canvasUv + dirs[i] * stepUv * 0.5) * 0.06;
+    acc += sampleLayerSource(canvasUv + dirs[i] * stepUv * 1.0) * 0.04;
   }
   return acc;
 }
@@ -323,166 +339,204 @@ void main() {
   float maskVal = sampleFeatheredMask(v_uv);
   float baseMixAmt = clamp(maskVal * u_opacity, 0.0, 1.0);
 
-  if (baseMixAmt <= 0.0005) {
+  if (baseMixAmt <= 0.0005 && u_halation <= 0.005) {
     outColor = accum;
     return;
   }
 
   vec2 px = v_uv * u_resolution;
-  vec2 canvasSampleUv = v_uv;
-  float scanShade = 1.0;
+  vec3 finalRgb = accum.rgb;
 
-  if (u_pixelMode == 1 || (u_pixelMode == 4 && u_ditherType == 0)) {
-    float s = max(u_pixelSize, 1.0);
-    vec2 q = (floor(px / s) + 0.5) * s;
-    canvasSampleUv = clamp(q / u_resolution, 0.0, 1.0);
-  } else if (u_pixelMode == 2) {
-    vec2 q = hexQuantize(px, u_pixelSize);
-    canvasSampleUv = clamp(q / u_resolution, 0.0, 1.0);
-  } else if (u_pixelMode == 3) {
-    float s = max(u_pixelSize, 2.0);
-    float qy = (floor(px.y / s) + 0.5) * s;
-    float qx = (floor(px.x / max(s * 0.5, 1.0)) + 0.5) * max(s * 0.5, 1.0);
-    canvasSampleUv = clamp(vec2(qx, qy) / u_resolution, 0.0, 1.0);
-    float phase = fract(px.y / s);
-    scanShade = 0.78 + 0.22 * smoothstep(0.0, 0.25, phase) * smoothstep(1.0, 0.75, phase);
+  if (baseMixAmt > 0.0005) {
+    vec2 canvasSampleUv = v_uv;
+    float scanShade = 1.0;
+
+    if (u_pixelMode == 1 || (u_pixelMode == 4 && u_ditherType == 0)) {
+      float s = max(u_pixelSize, 1.0);
+      vec2 q = (floor(px / s) + 0.5) * s;
+      canvasSampleUv = clamp(q / u_resolution, 0.0, 1.0);
+    } else if (u_pixelMode == 2) {
+      vec2 q = hexQuantize(px, u_pixelSize);
+      canvasSampleUv = clamp(q / u_resolution, 0.0, 1.0);
+    } else if (u_pixelMode == 3) {
+      float s = max(u_pixelSize, 2.0);
+      float qy = (floor(px.y / s) + 0.5) * s;
+      float qx = (floor(px.x / max(s * 0.5, 1.0)) + 0.5) * max(s * 0.5, 1.0);
+      canvasSampleUv = clamp(vec2(qx, qy) / u_resolution, 0.0, 1.0);
+      float phase = fract(px.y / s);
+      scanShade = 0.78 + 0.22 * smoothstep(0.0, 0.25, phase) * smoothstep(1.0, 0.75, phase);
+    }
+
+    float rad = radians(u_rgbShiftAngle);
+    vec2 shift = vec2(cos(rad), sin(rad)) * (u_rgbShift / u_resolution);
+
+    vec4 sG = sampleWithBlur(canvasSampleUv);
+    vec4 sR = u_rgbShift > 0.2 ? sampleWithBlur(canvasSampleUv + shift) : sG;
+    vec4 sB = u_rgbShift > 0.2 ? sampleWithBlur(canvasSampleUv - shift) : sG;
+
+    float srcAlpha = max(sG.a, max(sR.a, sB.a) * (u_rgbShift > 0.5 ? 0.85 : 0.0));
+    float mixAmt = clamp(baseMixAmt * srcAlpha, 0.0, 1.0);
+
+    if (mixAmt > 0.0005) {
+      vec3 c = vec3(sR.r, sG.g, sB.b);
+
+      c = vec3(
+        pickChannel(c, u_channelMap.x),
+        pickChannel(c, u_channelMap.y),
+        pickChannel(c, u_channelMap.z)
+      );
+
+      c = mix(c, 1.0 - c, u_invertRGB);
+
+      c *= pow(2.0, u_exposure);
+      c = (c - 0.5) * u_contrast + 0.5;
+      c = clamp(c, 0.0, 1.0);
+
+      if (abs(u_hueShift) > 0.01) {
+        c = clamp(hueRotate(c, u_hueShift), 0.0, 1.0);
+      }
+      if (abs(u_vibrance) > 0.001) {
+        c = applyVibrance(c, u_vibrance);
+      }
+      float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      c = clamp(mix(vec3(lum), c, u_saturation), 0.0, 1.0);
+
+      if (u_solarize > 0.001) {
+        vec3 sol = 1.0 - abs(c - vec3(u_solarizeThreshold)) * 2.0;
+        vec3 solInv = abs(c - vec3(u_solarizeThreshold)) * 2.0;
+        vec3 solarColor = mix(solInv, 1.0 - sol, 0.35);
+        c = clamp(mix(c, solarColor, u_solarize), 0.0, 1.0);
+      }
+
+      if (u_posterize >= 2.0) {
+        c = floor(c * u_posterize + 0.5) / u_posterize;
+      }
+
+      // Multi-type Dithering (Bayer 4x4, Halftone Dots, Engraved Lines, Stochastic Noise)
+      if (u_pixelMode == 4) {
+        float s = max(u_pixelSize, 2.0);
+        vec3 dithered = c;
+        if (u_ditherType == 0) {
+          float b = bayer4(floor(px / s));
+          dithered = step(vec3(b), c);
+        } else if (u_ditherType == 1) {
+          vec2 cell = fract(px / s) - 0.5;
+          float dist = length(cell) * 1.4142;
+          dithered = vec3(
+            step(dist, sqrt(c.r)),
+            step(dist, sqrt(c.g)),
+            step(dist, sqrt(c.b))
+          );
+        } else if (u_ditherType == 2) {
+          float diag = abs(fract((px.x + px.y) / (s * 1.4)) - 0.5) * 2.0;
+          dithered = step(vec3(diag), c);
+        } else {
+          float rn = hash12(floor(px / max(s * 0.5, 1.0)));
+          dithered = step(vec3(rn), c);
+        }
+        c = mix(c, dithered, u_ditherStrength);
+      }
+
+      if (u_gradientMapAmount > 0.001) {
+        float t = clamp(dot(c, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+        vec3 mapped = t < 0.5
+          ? mix(u_colorShadow, u_colorMid, t * 2.0)
+          : mix(u_colorMid, u_colorHighlight, (t - 0.5) * 2.0);
+        c = mix(c, mapped, u_gradientMapAmount);
+      }
+
+      c *= scanShade;
+      if (u_grain > 0.001) {
+        float g = (hash12(px) - 0.5) * u_grain * 1.4;
+        c = clamp(c + vec3(g), 0.0, 1.0);
+      }
+
+      if (u_noiseMode > 0 && u_noiseAmount > 0.001) {
+        float sc = max(u_noiseScale, 1.0);
+        vec2 nCoord = floor(px / sc);
+        if (u_noiseMode == 1) {
+          float n = (hash12(nCoord + vec2(13.7, 29.3)) - 0.5) * 2.0;
+          c = clamp(c + vec3(n * u_noiseAmount * 0.65), 0.0, 1.0);
+        } else if (u_noiseMode == 2) {
+          vec3 cn = vec3(
+            hash12(nCoord + vec2(1.1, 7.3)),
+            hash12(nCoord + vec2(37.2, 19.8)),
+            hash12(nCoord + vec2(73.9, 53.1))
+          ) - 0.5;
+          c = clamp(c + cn * u_noiseAmount * 1.35, 0.0, 1.0);
+        } else if (u_noiseMode == 3) {
+          float f = fbmNoise(px / (sc * 10.0));
+          vec3 cloud = mix(c * 0.55, c * 1.55 + vec3(0.08), f);
+          c = clamp(mix(c, cloud, u_noiseAmount), 0.0, 1.0);
+        } else if (u_noiseMode == 4) {
+          float s = step(0.5, hash12(nCoord + vec2(91.4, 17.2)));
+          c = mix(c, vec3(s), u_noiseAmount * 0.85);
+        }
+      }
+
+      vec3 blended = applyBlend(accum.rgb, c, u_blendMode);
+      finalRgb = mix(accum.rgb, blended, mixAmt);
+    }
   }
 
-  float rad = radians(u_rgbShiftAngle);
-  vec2 shift = vec2(cos(rad), sin(rad)) * (u_rgbShift / u_resolution);
-
-  vec4 sG = sampleWithBlur(canvasSampleUv);
-  vec4 sR = u_rgbShift > 0.2 ? sampleWithBlur(canvasSampleUv + shift) : sG;
-  vec4 sB = u_rgbShift > 0.2 ? sampleWithBlur(canvasSampleUv - shift) : sG;
-
-  float srcAlpha = max(sG.a, max(sR.a, sB.a) * (u_rgbShift > 0.5 ? 0.85 : 0.0));
-  float mixAmt = clamp(baseMixAmt * srcAlpha, 0.0, 1.0);
-
-  if (mixAmt <= 0.0005) {
-    outColor = accum;
-    return;
-  }
-
-  vec3 c = vec3(sR.r, sG.g, sB.b);
-
-  // 35mm Analog Film Halation Glow (warm crimson-orange highlight bloom)
+  // Mask-Aware 35mm Film Halation Glow (Object + Spill, Mask Edge Halo, or Whole Image Highlights)
   if (u_halation > 0.005) {
-    vec3 glow = vec3(0.0);
     const vec2 hDirs[8] = vec2[8](
       vec2( 1.0,  0.0), vec2(-1.0,  0.0),
       vec2( 0.0,  1.0), vec2( 0.0, -1.0),
       vec2( 0.707,  0.707), vec2(-0.707,  0.707),
       vec2( 0.707, -0.707), vec2(-0.707, -0.707)
     );
-    vec2 hRad = vec2(10.0 + u_halation * 22.0) / u_resolution;
-    for (int i = 0; i < 8; i++) {
-      vec3 sp1 = sampleSourceSafe(transformToSourceUv(canvasSampleUv + hDirs[i] * hRad * 0.5)).rgb;
-      vec3 sp2 = sampleSourceSafe(transformToSourceUv(canvasSampleUv + hDirs[i] * hRad * 1.15)).rgb;
-      float l1 = smoothstep(0.55, 0.98, dot(sp1, vec3(0.299, 0.587, 0.114)));
-      float l2 = smoothstep(0.55, 0.98, dot(sp2, vec3(0.299, 0.587, 0.114)));
-      glow += sp1 * l1 * 0.085 + sp2 * l2 * 0.055;
-    }
-    vec3 halationTint = vec3(1.0, 0.28, 0.12);
-    c = clamp(c + glow * halationTint * u_halation * 1.65, 0.0, 1.0);
-  }
+    const float hRings[3] = float[3](0.42, 0.95, 1.55);
+    const float hWeights[3] = float[3](0.068, 0.044, 0.024);
+    vec2 hRad = vec2(12.0 + u_halation * 34.0) / u_resolution;
 
-  c = vec3(
-    pickChannel(c, u_channelMap.x),
-    pickChannel(c, u_channelMap.y),
-    pickChannel(c, u_channelMap.z)
-  );
-
-  c = mix(c, 1.0 - c, u_invertRGB);
-
-  c *= pow(2.0, u_exposure);
-  c = (c - 0.5) * u_contrast + 0.5;
-  c = clamp(c, 0.0, 1.0);
-
-  if (abs(u_hueShift) > 0.01) {
-    c = clamp(hueRotate(c, u_hueShift), 0.0, 1.0);
-  }
-  if (abs(u_vibrance) > 0.001) {
-    c = applyVibrance(c, u_vibrance);
-  }
-  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = clamp(mix(vec3(lum), c, u_saturation), 0.0, 1.0);
-
-  if (u_solarize > 0.001) {
-    vec3 sol = 1.0 - abs(c - vec3(u_solarizeThreshold)) * 2.0;
-    vec3 solInv = abs(c - vec3(u_solarizeThreshold)) * 2.0;
-    vec3 solarColor = mix(solInv, 1.0 - sol, 0.35);
-    c = clamp(mix(c, solarColor, u_solarize), 0.0, 1.0);
-  }
-
-  if (u_posterize >= 2.0) {
-    c = floor(c * u_posterize + 0.5) / u_posterize;
-  }
-
-  // Multi-type Dithering (Bayer 4x4, Halftone Dots, Engraved Lines, Stochastic Noise)
-  if (u_pixelMode == 4) {
-    float s = max(u_pixelSize, 2.0);
-    vec3 dithered = c;
-    if (u_ditherType == 0) {
-      float b = bayer4(floor(px / s));
-      dithered = step(vec3(b), c);
-    } else if (u_ditherType == 1) {
-      vec2 cell = fract(px / s) - 0.5;
-      float dist = length(cell) * 1.4142;
-      dithered = vec3(
-        step(dist, sqrt(c.r)),
-        step(dist, sqrt(c.g)),
-        step(dist, sqrt(c.b))
-      );
-    } else if (u_ditherType == 2) {
-      float diag = abs(fract((px.x + px.y) / (s * 1.4)) - 0.5) * 2.0;
-      dithered = step(vec3(diag), c);
+    if (u_halationMode == 0) {
+      vec3 glow = vec3(0.0);
+      for (int i = 0; i < 8; i++) {
+        for (int r = 0; r < 3; r++) {
+          vec2 tUv = clamp(v_uv + hDirs[i] * hRad * hRings[r], 0.0, 1.0);
+          float tm = sampleFeatheredMask(tUv);
+          if (tm > 0.001) {
+            vec4 ts = sampleLayerSource(tUv);
+            float luma = dot(ts.rgb, vec3(0.299, 0.587, 0.114));
+            float emit = smoothstep(0.22, 0.92, luma) * 0.85 + 0.15;
+            glow += mix(ts.rgb, vec3(1.0), 0.45) * emit * tm * ts.a * hWeights[r];
+          }
+        }
+      }
+      vec3 bloom = clamp(glow * u_halationColor * u_halation * 2.1 * u_opacity, 0.0, 0.95);
+      finalRgb = 1.0 - (1.0 - finalRgb) * (1.0 - bloom);
+    } else if (u_halationMode == 1) {
+      float maskBlur = 0.0;
+      for (int i = 0; i < 8; i++) {
+        for (int r = 0; r < 3; r++) {
+          vec2 tUv = clamp(v_uv + hDirs[i] * hRad * hRings[r], 0.0, 1.0);
+          float tm = sampleFeatheredMask(tUv);
+          float sa = (u_hasOwnSource == 1 || u_isSolid == 1) ? sampleLayerSource(tUv).a : 1.0;
+          maskBlur += tm * sa * hWeights[r];
+        }
+      }
+      float centerM = maskVal * ((u_hasOwnSource == 1 || u_isSolid == 1) ? sampleLayerSource(v_uv).a : 1.0);
+      float halo = clamp(maskBlur * 1.25 - centerM * 0.42, 0.0, 1.0) + maskBlur * 0.35;
+      vec3 bloom = clamp(u_halationColor * halo * u_halation * 1.45 * u_opacity, 0.0, 0.95);
+      finalRgb = 1.0 - (1.0 - finalRgb) * (1.0 - bloom);
     } else {
-      float rn = hash12(floor(px / max(s * 0.5, 1.0)));
-      dithered = step(vec3(rn), c);
-    }
-    c = mix(c, dithered, u_ditherStrength);
-  }
-
-  if (u_gradientMapAmount > 0.001) {
-    float t = clamp(dot(c, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
-    vec3 mapped = t < 0.5
-      ? mix(u_colorShadow, u_colorMid, t * 2.0)
-      : mix(u_colorMid, u_colorHighlight, (t - 0.5) * 2.0);
-    c = mix(c, mapped, u_gradientMapAmount);
-  }
-
-  c *= scanShade;
-  if (u_grain > 0.001) {
-    float g = (hash12(px) - 0.5) * u_grain * 1.4;
-    c = clamp(c + vec3(g), 0.0, 1.0);
-  }
-
-  if (u_noiseMode > 0 && u_noiseAmount > 0.001) {
-    float sc = max(u_noiseScale, 1.0);
-    vec2 nCoord = floor(px / sc);
-    if (u_noiseMode == 1) {
-      float n = (hash12(nCoord + vec2(13.7, 29.3)) - 0.5) * 2.0;
-      c = clamp(c + vec3(n * u_noiseAmount * 0.65), 0.0, 1.0);
-    } else if (u_noiseMode == 2) {
-      vec3 cn = vec3(
-        hash12(nCoord + vec2(1.1, 7.3)),
-        hash12(nCoord + vec2(37.2, 19.8)),
-        hash12(nCoord + vec2(73.9, 53.1))
-      ) - 0.5;
-      c = clamp(c + cn * u_noiseAmount * 1.35, 0.0, 1.0);
-    } else if (u_noiseMode == 3) {
-      float f = fbmNoise(px / (sc * 10.0));
-      vec3 cloud = mix(c * 0.55, c * 1.55 + vec3(0.08), f);
-      c = clamp(mix(c, cloud, u_noiseAmount), 0.0, 1.0);
-    } else if (u_noiseMode == 4) {
-      float s = step(0.5, hash12(nCoord + vec2(91.4, 17.2)));
-      c = mix(c, vec3(s), u_noiseAmount * 0.85);
+      vec3 glow = vec3(0.0);
+      for (int i = 0; i < 8; i++) {
+        for (int r = 0; r < 3; r++) {
+          vec2 tUv = clamp(v_uv + hDirs[i] * hRad * hRings[r], 0.0, 1.0);
+          vec3 sp = texture(u_accumTex, tUv).rgb;
+          float l = smoothstep(0.45, 0.96, dot(sp, vec3(0.299, 0.587, 0.114)));
+          glow += sp * l * hWeights[r];
+        }
+      }
+      vec3 bloom = clamp(glow * u_halationColor * u_halation * 2.2 * u_opacity, 0.0, 0.95);
+      finalRgb = 1.0 - (1.0 - finalRgb) * (1.0 - bloom);
     }
   }
 
-  vec3 blended = applyBlend(accum.rgb, c, u_blendMode);
-  vec3 finalRgb = mix(accum.rgb, blended, mixAmt);
-  outColor = vec4(finalRgb, 1.0);
+  outColor = vec4(clamp(finalRgb, 0.0, 1.0), 1.0);
 }
 `;
 
@@ -602,6 +656,12 @@ const NOISE_MODE_MAP: Record<NoiseMode, number> = {
   chroma: 2,
   perlin: 3,
   static: 4,
+};
+
+const HALATION_MODE_MAP: Record<HalationMode, number> = {
+  object: 0,
+  mask: 1,
+  image: 2,
 };
 
 const CHANNEL_MAP: Record<ChannelSource, number> = {
@@ -886,6 +946,9 @@ export class ChromaWebGLEngine {
 
       gl.uniform2f(loc('u_sourceResolution'), sourceW, sourceH);
       gl.uniform1i(loc('u_hasOwnSource'), useOwn ? 1 : 0);
+      gl.uniform1i(loc('u_isSolid'), layer.kind === 'solid' ? 1 : 0);
+      const solidRgb = hexToRgbNorm(layer.solidColor ?? '#ff006e');
+      gl.uniform3f(loc('u_solidColor'), solidRgb[0], solidRgb[1], solidRgb[2]);
       gl.uniform2f(loc('u_offset'), tr.offsetX, tr.offsetY);
       gl.uniform2f(loc('u_pivot'), tr.pivotX ?? 0.5, tr.pivotY ?? 0.5);
       gl.uniform1f(loc('u_scale'), tr.scale);
@@ -902,6 +965,9 @@ export class ChromaWebGLEngine {
       gl.uniform1i(loc('u_ditherType'), DITHER_TYPE_MAP[fx.ditherType ?? 'bayer']);
       gl.uniform1f(loc('u_ditherStrength'), fx.ditherStrength);
       gl.uniform1f(loc('u_halation'), fx.halation ?? 0);
+      gl.uniform1i(loc('u_halationMode'), HALATION_MODE_MAP[fx.halationMode ?? 'object']);
+      const halRgb = hexToRgbNorm(fx.halationColor ?? '#ff3d1a');
+      gl.uniform3f(loc('u_halationColor'), halRgb[0], halRgb[1], halRgb[2]);
       gl.uniform1i(loc('u_blurMode'), BLUR_MODE_MAP[fx.blurMode ?? 'none']);
       gl.uniform1f(loc('u_blurAmount'), fx.blurAmount ?? 0);
       gl.uniform1f(loc('u_blurFocus'), fx.blurFocus ?? 0.5);
@@ -982,6 +1048,26 @@ export class ChromaWebGLEngine {
     gl.uniform1i(dloc('u_activeMaskInvert'), activeLayer?.invertMask ? 1 : 0);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  public sampleRenderedColor(x: number, y: number): {
+    r: number;
+    g: number;
+    b: number;
+    hex: string;
+  } {
+    const gl = this.gl;
+    const px = Math.max(0, Math.min(this.width - 1, Math.round(x)));
+    const py = Math.max(0, Math.min(this.height - 1, this.height - 1 - Math.round(y)));
+    const buf = new Uint8Array(4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    const r = buf[0];
+    const g = buf[1];
+    const b = buf[2];
+    const hex =
+      '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
+    return { r, g, b, hex };
   }
 
   public dispose(): void {

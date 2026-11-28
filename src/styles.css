@@ -1269,3 +1269,198 @@ select.select-input option {
   background: #f43f5e;
   border-color: #fb7185;
 }
+
+/* 3-Column Canvas Tools Row & Crop Aspect Grid */
+.tool-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.aspect-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+/* Composable Mask Stack */
+.mask-stack-box {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: #0c0e14;
+}
+
+.mask-stack-add-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-bottom: 7px;
+}
+
+.mask-stack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  height: 112px;
+  overflow-y: auto;
+  padding-right: 2px;
+  margin-bottom: 7px;
+}
+
+.mask-stack-empty {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-align: center;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+}
+
+.mask-item-card {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  transition: all 0.1s ease;
+}
+.mask-item-card:hover {
+  border-color: var(--border-bright);
+}
+.mask-item-card.active {
+  border-color: var(--accent-cyan);
+  background: rgba(0, 245, 212, 0.08);
+}
+
+.mask-item-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mask-op-pill {
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.mask-op-pill.add {
+  background: rgba(0, 245, 212, 0.16);
+  border-color: rgba(0, 245, 212, 0.45);
+  color: var(--accent-cyan);
+}
+.mask-op-pill.subtract {
+  background: rgba(255, 42, 95, 0.18);
+  border-color: rgba(255, 42, 95, 0.5);
+  color: #ff6b8f;
+}
+.mask-op-pill.intersect {
+  background: rgba(255, 190, 11, 0.16);
+  border-color: rgba(255, 190, 11, 0.45);
+  color: #ffbe0b;
+}
+
+.mask-item-controls {
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+}
+
+/* Solid Color Layer Badge */
+.layer-kind-pill.solid {
+  background: rgba(255, 0, 110, 0.18);
+  color: #ff69a8;
+}
+.solid-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  display: inline-block;
+  align-self: center;
+}
+
+/* Floating Crop Action Bar */
+.crop-action-bar {
+  position: absolute;
+  bottom: 50px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px 12px;
+  border-radius: 999px;
+  background: rgba(16, 18, 26, 0.94);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--accent-cyan);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.65);
+  z-index: 14;
+  white-space: nowrap;
+}
+
+/* Unified Color Picker + Eyedropper + Recent Colors */
+.color-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.color-picker-row input[type='color'] {
+  width: 32px;
+  height: 26px;
+  border: 1px solid var(--border-bright);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  padding: 1px;
+}
+.color-hex-badge {
+  flex: 1;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: #0c0e13;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-primary);
+}
+.recent-colors-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+}
+.recent-colors-label {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.eyedropper-banner {
+  border-color: var(--accent-amber);
+  color: #ffe29a;
+}

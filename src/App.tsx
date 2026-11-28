@@ -10,17 +10,25 @@ import {
   Save,
   Check,
   Scan,
+  Crop,
 } from 'lucide-react';
 import {
   BaseToneParams,
+  BezierNode,
   BlendMode,
+  CropRect,
   DEFAULT_BASE_TONE,
   DEFAULT_EFFECTS,
   DEFAULT_TRANSFORM,
   EffectLayer,
   EffectParams,
+  EyedropperTarget,
+  GradientMaskType,
   ImageAsset,
   LayerTransform,
+  LumaMaskMode,
+  MaskCombineOp,
+  MaskComponent,
   MaskTool,
   Preset,
   SavedProjectRecord,
@@ -30,13 +38,11 @@ import { PRESETS, mergePresetEffects } from './presets';
 import { createSampleImages } from './sampleImages';
 import { ChromaWebGLEngine } from './engine/webglEngine';
 import {
-  applyColorRangeMask,
   clearPaintCanvas,
   copyMaskCanvas,
   createMaskCanvas,
   createPaintCanvas,
   fillMaskCanvas,
-  generateLuminanceMask,
   invertMaskCanvas,
   isMaskCanvasEmpty,
   paintBrushDab,
@@ -45,11 +51,19 @@ import {
   paintColorPenSegment,
   paintDemoSpotlightMask,
   paintLassoMask,
-  paintShapeMask,
   pasteMaskCanvas,
   resizeMaskCanvas,
   samplePixelColor,
 } from './engine/maskUtils';
+import {
+  compositeMaskStack,
+  createPresetBezierNodes,
+  cropCanvasRegion,
+  makeBezierNodeId,
+  makeMaskComponentId,
+  remapMaskStackForCrop,
+  toggleBezierNodeSmooth,
+} from './engine/maskStack';
 import {
   deleteProjectRecord,
   listProjects,
@@ -66,12 +80,41 @@ import { ConfirmModal } from './components/ConfirmModal';
 
 const CUSTOM_PRESETS_KEY = 'chromalab.customPresets.v1';
 const LAST_PROJECT_KEY = 'chromalab.lastProjectId.v1';
+const RECENT_COLORS_KEY = 'chromalab.recentColors.v1';
+const INITIAL_MASK_ITEM_ID = 'mask-init-1';
+const DEFAULT_CROP_RECT: CropRect = { x: 0.08, y: 0.08, w: 0.84, h: 0.84 };
 
 type UndoEntry =
-  | { kind: 'mask'; data: ImageData }
-  | { kind: 'paint'; data: ImageData }
-  | { kind: 'transform'; data: LayerTransform }
-  | { kind: 'effects'; effects: EffectParams; blendMode: BlendMode };
+  | { kind: 'mask'; ts: number; data: ImageData }
+  | {
+      kind: 'maskStack';
+      ts: number;
+      maskStack: MaskComponent[];
+      maskEnabled: boolean;
+      invertMask: boolean;
+      itemPaints: Record<string, ImageData>;
+    }
+  | { kind: 'paint'; ts: number; data: ImageData }
+  | { kind: 'transform'; ts: number; data: LayerTransform }
+  | { kind: 'effects'; ts: number; effects: EffectParams; blendMode: BlendMode; solidColor?: string };
+
+interface CropUndoEntry {
+  ts: number;
+  baseImage: ImageAsset;
+  layers: EffectLayer[];
+  masks: Map<string, ImageData>;
+  maskItemPaints: Map<string, ImageData>;
+  paints: Map<string, ImageData>;
+}
+
+function cloneMaskStack(stack: MaskComponent[] | undefined): MaskComponent[] {
+  if (!stack) return [];
+  return stack.map((item) =>
+    item.kind === 'bezier'
+      ? { ...item, nodes: item.nodes.map((n) => ({ ...n })) }
+      : { ...item }
+  );
+}
 
 interface ConfirmDialogState {
   title: string;
@@ -90,6 +133,17 @@ function loadStoredCustomPresets(): Preset[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadStoredRecentColors(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_COLORS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((c) => typeof c === 'string').slice(0, 8) : [];
   } catch {
     return [];
   }
@@ -194,19 +248,41 @@ export const App: React.FC = () => {
       invertMask: false,
       maskFeather: 4,
       sourceImageId: null,
+      maskStack: [
+        {
+          id: INITIAL_MASK_ITEM_ID,
+          name: 'Spotlight Paint',
+          kind: 'paint',
+          op: 'add',
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+        },
+      ],
       transform: { ...DEFAULT_TRANSFORM },
       effects: mergePresetEffects(PRESETS[0].effects),
     },
   ]);
   // null means Base Photo is selected for Base Tone & Vibrance adjustments
   const [activeLayerId, setActiveLayerId] = useState<string | null>('layer-1');
+  const [activeMaskItemId, setActiveMaskItemId] = useState<string | null>(INITIAL_MASK_ITEM_ID);
+  const [selectedBezierNodeId, setSelectedBezierNodeId] = useState<string | null>(null);
 
   // Tool & Viewport State
   const [tool, setTool] = useState<MaskTool>('brush');
   const [shapeKind, setShapeKind] = useState<ShapeKind>('rect');
-  const [shapeSubtract, setShapeSubtract] = useState(false);
+  const [shapeOp, setShapeOp] = useState<MaskCombineOp>('add');
+  const [gradientDrawType, setGradientDrawType] = useState<GradientMaskType>('linear');
+  const [gradientOp, setGradientOp] = useState<MaskCombineOp>('add');
+  const [bezierOp, setBezierOp] = useState<MaskCombineOp>('add');
   const [brushSize, setBrushSize] = useState(54);
   const [brushHardness, setBrushHardness] = useState(0.55);
+
+  // Crop Tool state
+  const [cropRect, setCropRect] = useState<CropRect>({ ...DEFAULT_CROP_RECT });
+  const [cropAspect, setCropAspect] = useState<number | null>(null);
+  const [cropUndoDepth, setCropUndoDepth] = useState(0);
 
   // Color Pen tool state
   const [penColor, setPenColor] = useState('#ff006e');
@@ -214,6 +290,10 @@ export const App: React.FC = () => {
   const [penOpacity, setPenOpacity] = useState(1);
   const [penHardness, setPenHardness] = useState(0.8);
   const [penErase, setPenErase] = useState(false);
+
+  // Recent Colors & Canvas Eyedropper state
+  const [recentColors, setRecentColors] = useState<string[]>(() => loadStoredRecentColors());
+  const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget | null>(null);
 
   // Color Range (Magic Wand) state
   const [colorRangeTolerance, setColorRangeTolerance] = useState(0.24);
@@ -244,12 +324,19 @@ export const App: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<ChromaWebGLEngine | null>(null);
   const maskCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const maskItemCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const paintCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const activeStrokePaintRef = useRef<{ compId: string; erasePixels: boolean } | null>(null);
   const activePenLayerIdRef = useRef<string | null>(null);
+  const previousToolRef = useRef<MaskTool>('brush');
   const undoStackRef = useRef<Map<string, UndoEntry[]>>(new Map());
+  const cropUndoStackRef = useRef<CropUndoEntry[]>([]);
   const lastEffectUndoTsRef = useRef<number>(0);
+  const lastMaskUndoTsRef = useRef<number>(0);
   const layersRef = useRef<EffectLayer[]>(layers);
   layersRef.current = layers;
+  const baseImageRef = useRef<ImageAsset>(baseImage);
+  baseImageRef.current = baseImage;
   const hasUserEditedRef = useRef(false);
   const saveFeedbackTimerRef = useRef<number | null>(null);
   const copiedMaskRef = useRef<HTMLCanvasElement | null>(null);
@@ -265,7 +352,40 @@ export const App: React.FC = () => {
     [layers, activeLayerId]
   );
 
-  // Persist custom presets to localStorage
+  const activeMaskItem = useMemo(() => {
+    const stack = activeLayer?.maskStack;
+    if (!stack || stack.length === 0) return null;
+    return stack.find((m) => m.id === activeMaskItemId) ?? stack[stack.length - 1];
+  }, [activeLayer, activeMaskItemId]);
+
+  const activeGradientItem = useMemo(() => {
+    if (!activeLayer?.maskStack?.length) return null;
+    if (activeMaskItem?.kind === 'gradient') return activeMaskItem;
+    const rev = [...activeLayer.maskStack].reverse().find((m) => m.kind === 'gradient');
+    return rev && rev.kind === 'gradient' ? rev : null;
+  }, [activeLayer, activeMaskItem]);
+
+  const activeBezierItem = useMemo(() => {
+    if (!activeLayer?.maskStack?.length) return null;
+    if (activeMaskItem?.kind === 'bezier') return activeMaskItem;
+    const rev = [...activeLayer.maskStack].reverse().find((m) => m.kind === 'bezier');
+    return rev && rev.kind === 'bezier' ? rev : null;
+  }, [activeLayer, activeMaskItem]);
+
+  const handleSelectTool = useCallback(
+    (next: MaskTool) => {
+      if (next !== 'crop' && tool !== 'crop') {
+        previousToolRef.current = next;
+      } else if (next === 'crop' && tool !== 'crop') {
+        previousToolRef.current = tool;
+        setCropRect({ ...DEFAULT_CROP_RECT });
+      }
+      setTool(next);
+    },
+    [tool]
+  );
+
+  // Persist custom presets & recent colors to localStorage
   useEffect(() => {
     try {
       localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(customPresets));
@@ -273,6 +393,20 @@ export const App: React.FC = () => {
       // ignore storage errors
     }
   }, [customPresets]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECENT_COLORS_KEY, JSON.stringify(recentColors));
+    } catch {
+      // ignore storage errors
+    }
+  }, [recentColors]);
+
+  const recordRecentColor = useCallback((hex: string) => {
+    const clean = hex.trim().toLowerCase();
+    if (!/^#[0-9a-f]{6}$/i.test(clean)) return;
+    setRecentColors((prev) => [clean, ...prev.filter((c) => c.toLowerCase() !== clean)].slice(0, 8));
+  }, []);
 
   const ensureMaskCanvas = useCallback(
     (layerId: string, w: number, h: number, initDemo = false): HTMLCanvasElement => {
@@ -288,6 +422,26 @@ export const App: React.FC = () => {
       } else if (existing.width !== w || existing.height !== h) {
         existing = resizeMaskCanvas(existing, w, h);
         maskCanvasesRef.current.set(layerId, existing);
+      }
+      return existing;
+    },
+    []
+  );
+
+  const ensureMaskItemCanvas = useCallback(
+    (compId: string, w: number, h: number, initDemo = false): HTMLCanvasElement => {
+      let existing = maskItemCanvasesRef.current.get(compId);
+      if (!existing) {
+        existing = createMaskCanvas(w, h, false);
+        if (initDemo) {
+          paintDemoSpotlightMask(existing);
+        } else {
+          fillMaskCanvas(existing, 'black');
+        }
+        maskItemCanvasesRef.current.set(compId, existing);
+      } else if (existing.width !== w || existing.height !== h) {
+        existing = resizeMaskCanvas(existing, w, h);
+        maskItemCanvasesRef.current.set(compId, existing);
       }
       return existing;
     },
@@ -355,12 +509,19 @@ export const App: React.FC = () => {
 
     // Upload masks & paint canvases for all current layers
     for (const layer of layers) {
-      const mc = ensureMaskCanvas(
-        layer.id,
-        baseImage.width,
-        baseImage.height,
-        layer.id === 'layer-1' && !maskCanvasesRef.current.has('layer-1')
-      );
+      const isDemoInit = layer.id === 'layer-1' && !maskCanvasesRef.current.has('layer-1');
+      if (isDemoInit && !maskItemCanvasesRef.current.has(INITIAL_MASK_ITEM_ID)) {
+        ensureMaskItemCanvas(INITIAL_MASK_ITEM_ID, baseImage.width, baseImage.height, true);
+      }
+      const mc = ensureMaskCanvas(layer.id, baseImage.width, baseImage.height, isDemoInit);
+      if (layer.maskStack && layer.maskStack.length > 0) {
+        for (const item of layer.maskStack) {
+          if (item.kind === 'paint') {
+            ensureMaskItemCanvas(item.id, baseImage.width, baseImage.height);
+          }
+        }
+        compositeMaskStack(mc, layer.maskStack, maskItemCanvasesRef.current, baseImage.source);
+      }
       engine.uploadMask(layer.id, mc);
 
       if (layer.kind === 'paint') {
@@ -406,6 +567,14 @@ export const App: React.FC = () => {
     engine.uploadImage(baseImage.id, baseImage.source);
     for (const layer of layers) {
       const mc = ensureMaskCanvas(layer.id, baseImage.width, baseImage.height);
+      if (layer.maskStack && layer.maskStack.length > 0) {
+        for (const item of layer.maskStack) {
+          if (item.kind === 'paint') {
+            ensureMaskItemCanvas(item.id, baseImage.width, baseImage.height);
+          }
+        }
+        compositeMaskStack(mc, layer.maskStack, maskItemCanvasesRef.current, baseImage.source);
+      }
       engine.uploadMask(layer.id, mc);
       if (layer.kind === 'paint') {
         const pc = ensurePaintCanvas(layer.id, baseImage.width, baseImage.height);
@@ -473,11 +642,42 @@ export const App: React.FC = () => {
   const pushMaskUndo = useCallback(
     (layerId: string) => {
       const mc = maskCanvasesRef.current.get(layerId);
+      const target = layersRef.current.find((l) => l.id === layerId);
+      if (target) {
+        const itemPaints: Record<string, ImageData> = {};
+        for (const item of target.maskStack ?? []) {
+          if (item.kind === 'paint') {
+            const pc = maskItemCanvasesRef.current.get(item.id);
+            if (pc) {
+              itemPaints[item.id] = pc.getContext('2d')!.getImageData(0, 0, pc.width, pc.height);
+            }
+          }
+        }
+        pushUndoEntry(layerId, {
+          kind: 'maskStack',
+          ts: Date.now(),
+          maskStack: cloneMaskStack(target.maskStack),
+          maskEnabled: target.maskEnabled,
+          invertMask: target.invertMask,
+          itemPaints,
+        });
+        return;
+      }
       if (!mc) return;
       const snap = mc.getContext('2d')!.getImageData(0, 0, mc.width, mc.height);
-      pushUndoEntry(layerId, { kind: 'mask', data: snap });
+      pushUndoEntry(layerId, { kind: 'mask', ts: Date.now(), data: snap });
     },
     [pushUndoEntry]
+  );
+
+  const pushMaskStackUndoDebounced = useCallback(
+    (layerId: string, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastMaskUndoTsRef.current < 650) return;
+      lastMaskUndoTsRef.current = now;
+      pushMaskUndo(layerId);
+    },
+    [pushMaskUndo]
   );
 
   const pushPaintUndo = useCallback(
@@ -485,7 +685,7 @@ export const App: React.FC = () => {
       const pc = paintCanvasesRef.current.get(layerId);
       if (!pc) return;
       const snap = pc.getContext('2d')!.getImageData(0, 0, pc.width, pc.height);
-      pushUndoEntry(layerId, { kind: 'paint', data: snap });
+      pushUndoEntry(layerId, { kind: 'paint', ts: Date.now(), data: snap });
     },
     [pushUndoEntry]
   );
@@ -494,7 +694,7 @@ export const App: React.FC = () => {
     (layerId: string) => {
       const target = layersRef.current.find((l) => l.id === layerId);
       if (!target) return;
-      pushUndoEntry(layerId, { kind: 'transform', data: { ...target.transform } });
+      pushUndoEntry(layerId, { kind: 'transform', ts: Date.now(), data: { ...target.transform } });
     },
     [pushUndoEntry]
   );
@@ -510,20 +710,85 @@ export const App: React.FC = () => {
       lastEffectUndoTsRef.current = now;
       pushUndoEntry(layerId, {
         kind: 'effects',
+        ts: now,
         effects: { ...target.effects },
         blendMode: target.blendMode,
+        solidColor: target.solidColor,
       });
     },
     [pushUndoEntry]
   );
 
-  const handleUndo = useCallback(() => {
-    if (!activeLayerId) return;
-    const stack = undoStackRef.current.get(activeLayerId);
-    if (!stack || stack.length === 0) return;
+  const rebakeLayerMask = useCallback(
+    (layerId: string, stack: MaskComponent[], upload = true) => {
+      const bi = baseImageRef.current;
+      const mc = ensureMaskCanvas(layerId, bi.width, bi.height);
+      if (stack.length > 0) {
+        for (const item of stack) {
+          if (item.kind === 'paint') {
+            ensureMaskItemCanvas(item.id, bi.width, bi.height);
+          }
+        }
+        compositeMaskStack(mc, stack, maskItemCanvasesRef.current, bi.source);
+      } else {
+        fillMaskCanvas(mc, 'black');
+      }
+      if (upload) {
+        engineRef.current?.uploadMask(layerId, mc);
+        if (layerId === activeLayerId) {
+          setActiveMaskEmpty(isMaskCanvasEmpty(mc));
+        }
+        renderFrame(false);
+      }
+    },
+    [ensureMaskCanvas, ensureMaskItemCanvas, activeLayerId, renderFrame]
+  );
 
-    const entry = stack.pop()!;
-    setUndoDepth(stack.length);
+  const handleUndo = useCallback(() => {
+    const layerStack = activeLayerId ? undoStackRef.current.get(activeLayerId) : undefined;
+    const topLayer = layerStack && layerStack.length > 0 ? layerStack[layerStack.length - 1] : null;
+    const topCrop =
+      cropUndoStackRef.current.length > 0
+        ? cropUndoStackRef.current[cropUndoStackRef.current.length - 1]
+        : null;
+
+    if (topCrop && (!topLayer || topCrop.ts >= topLayer.ts)) {
+      const cropSnap = cropUndoStackRef.current.pop()!;
+      setCropUndoDepth(cropUndoStackRef.current.length);
+      const oldW = cropSnap.baseImage.width;
+      const oldH = cropSnap.baseImage.height;
+
+      maskCanvasesRef.current.clear();
+      cropSnap.masks.forEach((imgData, id) => {
+        const mc = createMaskCanvas(oldW, oldH, false);
+        mc.getContext('2d')!.putImageData(imgData, 0, 0);
+        maskCanvasesRef.current.set(id, mc);
+      });
+      maskItemCanvasesRef.current.clear();
+      cropSnap.maskItemPaints.forEach((imgData, id) => {
+        const mc = createMaskCanvas(oldW, oldH, false);
+        mc.getContext('2d')!.putImageData(imgData, 0, 0);
+        maskItemCanvasesRef.current.set(id, mc);
+      });
+      paintCanvasesRef.current.clear();
+      cropSnap.paints.forEach((imgData, id) => {
+        const pc = createPaintCanvas(oldW, oldH);
+        pc.getContext('2d')!.putImageData(imgData, 0, 0);
+        paintCanvasesRef.current.set(id, pc);
+      });
+
+      setBaseImage(cropSnap.baseImage);
+      setLayers(cropSnap.layers);
+      setProjectLoadNonce((n) => n + 1);
+      setTool((cur) => (cur === 'crop' ? previousToolRef.current : cur));
+      markDirty();
+      return;
+    }
+
+    if (!activeLayerId || !layerStack || layerStack.length === 0) return;
+
+    const entry = layerStack.pop()!;
+    setUndoDepth(layerStack.length);
 
     if (entry.kind === 'mask') {
       const mc = maskCanvasesRef.current.get(activeLayerId);
@@ -533,6 +798,26 @@ export const App: React.FC = () => {
         setActiveMaskEmpty(isMaskCanvasEmpty(mc));
         renderFrame(false);
       }
+    } else if (entry.kind === 'maskStack') {
+      const bi = baseImageRef.current;
+      for (const [itemId, imgData] of Object.entries(entry.itemPaints)) {
+        const ipc = ensureMaskItemCanvas(itemId, bi.width, bi.height);
+        ipc.getContext('2d')!.putImageData(imgData, 0, 0);
+      }
+      const restoredStack = cloneMaskStack(entry.maskStack);
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === activeLayerId
+            ? {
+                ...l,
+                maskStack: restoredStack,
+                maskEnabled: entry.maskEnabled,
+                invertMask: entry.invertMask,
+              }
+            : l
+        )
+      );
+      rebakeLayerMask(activeLayerId, restoredStack, true);
     } else if (entry.kind === 'paint') {
       const pc = paintCanvasesRef.current.get(activeLayerId);
       if (pc) {
@@ -550,13 +835,18 @@ export const App: React.FC = () => {
       setLayers((prev) =>
         prev.map((l) =>
           l.id === activeLayerId
-            ? { ...l, effects: { ...entry.effects }, blendMode: entry.blendMode }
+            ? {
+                ...l,
+                effects: { ...entry.effects },
+                blendMode: entry.blendMode,
+                ...(entry.solidColor !== undefined ? { solidColor: entry.solidColor } : {}),
+              }
             : l
         )
       );
     }
     markDirty();
-  }, [activeLayerId, renderFrame, markDirty]);
+  }, [activeLayerId, ensureMaskItemCanvas, rebakeLayerMask, renderFrame, markDirty]);
 
   const syncMaskToGpu = useCallback(
     (layerId: string) => {
@@ -583,34 +873,131 @@ export const App: React.FC = () => {
     return undefined;
   }, [activeLayer, layers]);
 
-  // Mask Brush / Eraser handlers
+  // Mask Brush / Eraser handlers (integrated cleanly with Mask Stack)
   const handleStrokeStart = useCallback(
     (pt: { x: number; y: number }) => {
       const target = getTargetMaskLayer();
       if (!target) return;
-      const mc = ensureMaskCanvas(target.id, baseImage.width, baseImage.height);
       pushMaskUndo(target.id);
-      if (!target.maskEnabled) {
-        setLayers((prev) =>
-          prev.map((l) => (l.id === target.id ? { ...l, maskEnabled: true } : l))
-        );
+
+      const stack = target.maskStack ?? [];
+      let paintItemId: string | null = null;
+      let erasePixels = tool === 'eraser';
+      let nextStack = stack;
+
+      const selectedItem = stack.find((m) => m.id === activeMaskItemId);
+      const lastItem = stack[stack.length - 1];
+
+      if (tool === 'eraser') {
+        if (selectedItem?.kind === 'paint' && selectedItem.op === 'subtract') {
+          paintItemId = selectedItem.id;
+          erasePixels = false;
+        } else if (lastItem?.kind === 'paint' && lastItem.op === 'subtract') {
+          paintItemId = lastItem.id;
+          erasePixels = false;
+        } else if (lastItem?.kind === 'paint' && stack.length === 1 && lastItem.op === 'add') {
+          paintItemId = lastItem.id;
+          erasePixels = true;
+        } else if (stack.length > 0) {
+          const newComp: MaskComponent = {
+            id: makeMaskComponentId(),
+            name: 'Erase Paint',
+            kind: 'paint',
+            op: 'subtract',
+            enabled: true,
+            invert: false,
+            feather: 0,
+            opacity: 1,
+          };
+          paintItemId = newComp.id;
+          erasePixels = false;
+          nextStack = [...stack, newComp];
+        } else {
+          const newComp: MaskComponent = {
+            id: makeMaskComponentId(),
+            name: 'Brush Paint',
+            kind: 'paint',
+            op: 'add',
+            enabled: true,
+            invert: false,
+            feather: 0,
+            opacity: 1,
+          };
+          paintItemId = newComp.id;
+          erasePixels = true;
+          nextStack = [newComp];
+        }
+      } else {
+        if (selectedItem?.kind === 'paint' && selectedItem.op === 'add') {
+          paintItemId = selectedItem.id;
+        } else if (lastItem?.kind === 'paint' && lastItem.op === 'add') {
+          paintItemId = lastItem.id;
+        } else {
+          const newComp: MaskComponent = {
+            id: makeMaskComponentId(),
+            name: 'Brush Paint',
+            kind: 'paint',
+            op: 'add',
+            enabled: true,
+            invert: false,
+            feather: 0,
+            opacity: 1,
+          };
+          paintItemId = newComp.id;
+          nextStack = [...stack, newComp];
+        }
+        erasePixels = false;
       }
-      paintBrushDab(mc, pt.x, pt.y, brushSize, brushHardness, tool === 'eraser');
-      syncMaskToGpu(target.id);
+
+      const ipc = ensureMaskItemCanvas(paintItemId, baseImage.width, baseImage.height);
+      paintBrushDab(ipc, pt.x, pt.y, brushSize, brushHardness, erasePixels);
+      activeStrokePaintRef.current = { compId: paintItemId, erasePixels };
+      setActiveMaskItemId(paintItemId);
+
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+        )
+      );
+      rebakeLayerMask(target.id, nextStack, true);
+      markDirty();
     },
-    [getTargetMaskLayer, baseImage.width, baseImage.height, brushSize, brushHardness, tool, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]
+    [
+      getTargetMaskLayer,
+      pushMaskUndo,
+      tool,
+      activeMaskItemId,
+      ensureMaskItemCanvas,
+      baseImage.width,
+      baseImage.height,
+      brushSize,
+      brushHardness,
+      rebakeLayerMask,
+      markDirty,
+    ]
   );
 
   const handleStrokeMove = useCallback(
     (from: { x: number; y: number }, to: { x: number; y: number }) => {
       const id = activeLayerId ?? layers[layers.length - 1]?.id;
-      if (!id) return;
-      const mc = maskCanvasesRef.current.get(id);
-      if (!mc) return;
-      paintBrushSegment(mc, from.x, from.y, to.x, to.y, brushSize, brushHardness, tool === 'eraser');
-      syncMaskToGpu(id);
+      const stroke = activeStrokePaintRef.current;
+      if (!id || !stroke) return;
+      const target = layersRef.current.find((l) => l.id === id);
+      const ipc = maskItemCanvasesRef.current.get(stroke.compId);
+      if (!target || !ipc) return;
+      paintBrushSegment(
+        ipc,
+        from.x,
+        from.y,
+        to.x,
+        to.y,
+        brushSize,
+        brushHardness,
+        stroke.erasePixels
+      );
+      rebakeLayerMask(id, target.maskStack ?? [], true);
     },
-    [activeLayerId, layers, brushSize, brushHardness, tool, syncMaskToGpu]
+    [activeLayerId, layers, brushSize, brushHardness, rebakeLayerMask]
   );
 
   // Color Pen Drawing handlers (auto-creates a new Paint Layer if active layer isn't 'paint')
@@ -708,7 +1095,7 @@ export const App: React.FC = () => {
     renderFrame(false);
   }, [activeLayer, pushPaintUndo, markDirty, renderFrame]);
 
-  // Shape / Lasso completion
+  // Shape / Lasso completion (stacks editable shape or paint component into maskStack)
   const handleShapeComplete = useCallback(
     (
       mode: 'shape' | 'lasso',
@@ -718,24 +1105,90 @@ export const App: React.FC = () => {
     ) => {
       const target = getTargetMaskLayer();
       if (!target) return;
-      const mc = ensureMaskCanvas(target.id, baseImage.width, baseImage.height);
       pushMaskUndo(target.id);
-      if (!target.maskEnabled) {
-        setLayers((prev) =>
-          prev.map((l) => (l.id === target.id ? { ...l, maskEnabled: true } : l))
-        );
-      }
+      const stack = target.maskStack ?? [];
+
       if (mode === 'shape') {
-        paintShapeMask(mc, shapeKind, start.x, start.y, end.x, end.y, shapeSubtract);
-      } else {
-        paintLassoMask(mc, lassoPts, shapeSubtract);
+        const labelMap: Record<ShapeKind, string> = {
+          rect: 'Rect',
+          ellipse: 'Circle',
+          triangle: 'Triangle',
+          diamond: 'Diamond',
+          trapezoid: 'Trapezoid',
+          star: 'Star',
+        };
+        const newShape: MaskComponent = {
+          id: makeMaskComponentId(),
+          name: `${labelMap[shapeKind]} Shape`,
+          kind: 'shape',
+          op: shapeOp,
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+          shapeKind,
+          x0: start.x / baseImage.width,
+          y0: start.y / baseImage.height,
+          x1: end.x / baseImage.width,
+          y1: end.y / baseImage.height,
+        };
+        const nextStack = [...stack, newShape];
+        setActiveMaskItemId(newShape.id);
+        setLayers((prev) =>
+          prev.map((l) =>
+            l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+          )
+        );
+        rebakeLayerMask(target.id, nextStack, true);
+        markDirty();
+        return;
       }
-      syncMaskToGpu(target.id);
+
+      // Lasso -> paint into matching op Paint component
+      const last = stack[stack.length - 1];
+      let paintCompId: string;
+      let nextStack = stack;
+      if (last?.kind === 'paint' && last.op === shapeOp) {
+        paintCompId = last.id;
+      } else {
+        const newPaint: MaskComponent = {
+          id: makeMaskComponentId(),
+          name: shapeOp === 'subtract' ? 'Lasso Subtract' : 'Lasso Paint',
+          kind: 'paint',
+          op: shapeOp,
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+        };
+        paintCompId = newPaint.id;
+        nextStack = [...stack, newPaint];
+      }
+      const ipc = ensureMaskItemCanvas(paintCompId, baseImage.width, baseImage.height);
+      paintLassoMask(ipc, lassoPts, false);
+      setActiveMaskItemId(paintCompId);
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+        )
+      );
+      rebakeLayerMask(target.id, nextStack, true);
+      markDirty();
     },
-    [getTargetMaskLayer, baseImage.width, baseImage.height, shapeKind, shapeSubtract, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]
+    [
+      getTargetMaskLayer,
+      pushMaskUndo,
+      shapeKind,
+      shapeOp,
+      baseImage.width,
+      baseImage.height,
+      rebakeLayerMask,
+      ensureMaskItemCanvas,
+      markDirty,
+    ]
   );
 
-  // Color Range (Magic Wand) pick & reapply
+  // Color Range (Magic Wand) pick & reapply inside Mask Stack
   const handleColorRangePick = useCallback(
     (pt: { x: number; y: number }) => {
       const target = getTargetMaskLayer();
@@ -745,83 +1198,488 @@ export const App: React.FC = () => {
       const picked = samplePixelColor(sampleSrc, baseImage.width, baseImage.height, pt.x, pt.y);
       setSampledColor(picked);
 
-      const mc = ensureMaskCanvas(target.id, baseImage.width, baseImage.height);
       pushMaskUndo(target.id);
-      applyColorRangeMask(mc, sampleSrc, picked, colorRangeTolerance, colorRangeMode);
+      const stack = target.maskStack ?? [];
+      const op: MaskCombineOp =
+        colorRangeMode === 'subtract'
+          ? 'subtract'
+          : colorRangeMode === 'add'
+            ? 'add'
+            : 'add';
+      const newComp: MaskComponent = {
+        id: makeMaskComponentId(),
+        name: `Color ${picked.hex.toUpperCase()}`,
+        kind: 'color',
+        op,
+        enabled: true,
+        invert: false,
+        feather: 0,
+        opacity: 1,
+        r: picked.r,
+        g: picked.g,
+        b: picked.b,
+        hex: picked.hex,
+        tolerance: colorRangeTolerance,
+      };
+      const nextStack = colorRangeMode === 'replace' ? [newComp] : [...stack, newComp];
+      setActiveMaskItemId(newComp.id);
       setLayers((prev) =>
-        prev.map((l) => (l.id === target.id ? { ...l, maskEnabled: true } : l))
+        prev.map((l) =>
+          l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+        )
       );
-      syncMaskToGpu(target.id);
+      rebakeLayerMask(target.id, nextStack, true);
+      markDirty();
     },
     [
       getTargetMaskLayer,
       layerAssets,
       baseImage,
-      colorRangeTolerance,
-      colorRangeMode,
-      ensureMaskCanvas,
       pushMaskUndo,
-      syncMaskToGpu,
+      colorRangeMode,
+      colorRangeTolerance,
+      rebakeLayerMask,
+      markDirty,
     ]
   );
 
   const handleReapplyColorRange = useCallback(() => {
     const target = getTargetMaskLayer();
     if (!target || !sampledColor) return;
-    const sampleSrc =
-      (target.sourceImageId && layerAssets[target.sourceImageId]?.source) || baseImage.source;
-    const mc = ensureMaskCanvas(target.id, baseImage.width, baseImage.height);
     pushMaskUndo(target.id);
-    applyColorRangeMask(mc, sampleSrc, sampledColor, colorRangeTolerance, colorRangeMode);
+    const stack = target.maskStack ?? [];
+    const existingColor = [...stack].reverse().find((m) => m.kind === 'color');
+    let nextStack: MaskComponent[];
+    if (existingColor) {
+      nextStack = stack.map((m) =>
+        m.id === existingColor.id && m.kind === 'color'
+          ? {
+              ...m,
+              r: sampledColor.r,
+              g: sampledColor.g,
+              b: sampledColor.b,
+              hex: sampledColor.hex,
+              tolerance: colorRangeTolerance,
+            }
+          : m
+      );
+      setActiveMaskItemId(existingColor.id);
+    } else {
+      const op: MaskCombineOp = colorRangeMode === 'subtract' ? 'subtract' : 'add';
+      const newComp: MaskComponent = {
+        id: makeMaskComponentId(),
+        name: `Color ${sampledColor.hex.toUpperCase()}`,
+        kind: 'color',
+        op,
+        enabled: true,
+        invert: false,
+        feather: 0,
+        opacity: 1,
+        r: sampledColor.r,
+        g: sampledColor.g,
+        b: sampledColor.b,
+        hex: sampledColor.hex,
+        tolerance: colorRangeTolerance,
+      };
+      nextStack = colorRangeMode === 'replace' ? [newComp] : [...stack, newComp];
+      setActiveMaskItemId(newComp.id);
+    }
     setLayers((prev) =>
-      prev.map((l) => (l.id === target.id ? { ...l, maskEnabled: true } : l))
+      prev.map((l) =>
+        l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+      )
     );
-    syncMaskToGpu(target.id);
+    rebakeLayerMask(target.id, nextStack, true);
+    markDirty();
   }, [
     getTargetMaskLayer,
     sampledColor,
-    layerAssets,
-    baseImage,
+    pushMaskUndo,
     colorRangeTolerance,
     colorRangeMode,
-    ensureMaskCanvas,
-    pushMaskUndo,
-    syncMaskToGpu,
+    rebakeLayerMask,
+    markDirty,
   ]);
 
-  // Mask quick operations + Copy / Paste Mask
+  // Mask quick operations + Copy / Paste Mask + Composable Mask Stack CRUD
   const handleMaskFill = useCallback(
     (val: 'white' | 'black') => {
       if (!activeLayer) return;
-      const mc = ensureMaskCanvas(activeLayer.id, baseImage.width, baseImage.height);
       pushMaskUndo(activeLayer.id);
-      fillMaskCanvas(mc, val);
-      syncMaskToGpu(activeLayer.id);
+      if (val === 'black') {
+        const nextStack: MaskComponent[] = [];
+        setActiveMaskItemId(null);
+        setLayers((prev) =>
+          prev.map((l) => (l.id === activeLayer.id ? { ...l, maskStack: nextStack } : l))
+        );
+        rebakeLayerMask(activeLayer.id, nextStack, true);
+      } else {
+        const compId = makeMaskComponentId();
+        const ipc = ensureMaskItemCanvas(compId, baseImage.width, baseImage.height);
+        fillMaskCanvas(ipc, 'white');
+        const nextStack: MaskComponent[] = [
+          {
+            id: compId,
+            name: 'Full White Paint',
+            kind: 'paint',
+            op: 'add',
+            enabled: true,
+            invert: false,
+            feather: 0,
+            opacity: 1,
+          },
+        ];
+        setActiveMaskItemId(compId);
+        setLayers((prev) =>
+          prev.map((l) =>
+            l.id === activeLayer.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+          )
+        );
+        rebakeLayerMask(activeLayer.id, nextStack, true);
+      }
+      markDirty();
     },
-    [activeLayer, baseImage.width, baseImage.height, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]
+    [activeLayer, pushMaskUndo, ensureMaskItemCanvas, baseImage.width, baseImage.height, rebakeLayerMask, markDirty]
   );
 
   const handleMaskInvertPixels = useCallback(() => {
     if (!activeLayer) return;
-    const mc = ensureMaskCanvas(activeLayer.id, baseImage.width, baseImage.height);
     pushMaskUndo(activeLayer.id);
-    invertMaskCanvas(mc);
-    syncMaskToGpu(activeLayer.id);
-  }, [activeLayer, baseImage.width, baseImage.height, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]);
+    const stack = activeLayer.maskStack ?? [];
+    if (stack.length > 0 && activeMaskItem?.kind === 'paint') {
+      const ipc = ensureMaskItemCanvas(activeMaskItem.id, baseImage.width, baseImage.height);
+      invertMaskCanvas(ipc);
+      rebakeLayerMask(activeLayer.id, stack, true);
+      markDirty();
+    } else if (stack.length > 0) {
+      setLayers((prev) =>
+        prev.map((l) => (l.id === activeLayer.id ? { ...l, invertMask: !l.invertMask } : l))
+      );
+      markDirty();
+    } else {
+      const mc = ensureMaskCanvas(activeLayer.id, baseImage.width, baseImage.height);
+      invertMaskCanvas(mc);
+      syncMaskToGpu(activeLayer.id);
+    }
+  }, [
+    activeLayer,
+    activeMaskItem,
+    pushMaskUndo,
+    ensureMaskItemCanvas,
+    ensureMaskCanvas,
+    baseImage.width,
+    baseImage.height,
+    rebakeLayerMask,
+    syncMaskToGpu,
+    markDirty,
+  ]);
 
   const handleMaskAutoLuma = useCallback(
-    (mode: 'highlights' | 'midtones' | 'shadows') => {
+    (mode: LumaMaskMode) => {
       if (!activeLayer) return;
-      const mc = ensureMaskCanvas(activeLayer.id, baseImage.width, baseImage.height);
       pushMaskUndo(activeLayer.id);
-      generateLuminanceMask(mc, baseImage.source, mode, 0.5);
+      const labelMap: Record<LumaMaskMode, string> = {
+        highlights: 'Highlights',
+        midtones: 'Midtones',
+        shadows: 'Shadows',
+      };
+      const newComp: MaskComponent = {
+        id: makeMaskComponentId(),
+        name: `${labelMap[mode]} Tone`,
+        kind: 'luma',
+        op: 'add',
+        enabled: true,
+        invert: false,
+        feather: 0,
+        opacity: 1,
+        mode,
+        threshold: mode === 'highlights' ? 0.65 : mode === 'shadows' ? 0.35 : 0.5,
+        spread: 0.24,
+      };
+      const nextStack = [...(activeLayer.maskStack ?? []), newComp];
+      setActiveMaskItemId(newComp.id);
       setLayers((prev) =>
-        prev.map((l) => (l.id === activeLayer.id ? { ...l, maskEnabled: true } : l))
+        prev.map((l) =>
+          l.id === activeLayer.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+        )
       );
-      syncMaskToGpu(activeLayer.id);
+      rebakeLayerMask(activeLayer.id, nextStack, true);
+      markDirty();
     },
-    [activeLayer, baseImage, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]
+    [activeLayer, pushMaskUndo, rebakeLayerMask, markDirty]
   );
+
+  const handleAddMaskComponent = useCallback(
+    (kind: 'luma' | 'gradient' | 'shape' | 'bezier' | 'paint', subPreset?: 'oval' | 'roundedRect' | 'arch') => {
+      const target = getTargetMaskLayer();
+      if (!target) return;
+      pushMaskUndo(target.id);
+      let newComp: MaskComponent;
+      if (kind === 'luma') {
+        newComp = {
+          id: makeMaskComponentId(),
+          name: 'Midtones Tone',
+          kind: 'luma',
+          op: 'add',
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+          mode: 'midtones',
+          threshold: 0.5,
+          spread: 0.24,
+        };
+      } else if (kind === 'gradient') {
+        newComp = {
+          id: makeMaskComponentId(),
+          name: gradientDrawType === 'radial' ? 'Radial Gradient' : 'Linear Gradient',
+          kind: 'gradient',
+          op: gradientOp,
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+          gradientType: gradientDrawType,
+          startX: gradientDrawType === 'radial' ? 0.5 : 0.2,
+          startY: 0.5,
+          endX: 0.85,
+          endY: 0.5,
+          midpoint: 0.5,
+          reverse: false,
+        };
+        setTool('gradient');
+      } else if (kind === 'shape') {
+        newComp = {
+          id: makeMaskComponentId(),
+          name: `${shapeKind} Shape`,
+          kind: 'shape',
+          op: shapeOp,
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+          shapeKind,
+          x0: 0.25,
+          y0: 0.25,
+          x1: 0.75,
+          y1: 0.75,
+        };
+      } else if (kind === 'bezier') {
+        const preset = subPreset ?? 'oval';
+        const nodes = subPreset ? createPresetBezierNodes(preset) : [];
+        newComp = {
+          id: makeMaskComponentId(),
+          name: subPreset ? `Bezier ${preset}` : 'Bezier Curve',
+          kind: 'bezier',
+          op: bezierOp,
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+          nodes,
+          closed: Boolean(subPreset),
+        };
+        setSelectedBezierNodeId(nodes[0]?.id ?? null);
+        setTool('bezier');
+      } else {
+        const id = makeMaskComponentId();
+        ensureMaskItemCanvas(id, baseImage.width, baseImage.height);
+        newComp = {
+          id,
+          name: 'Paint Mask',
+          kind: 'paint',
+          op: 'add',
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+        };
+        setTool('brush');
+      }
+      const nextStack = [...(target.maskStack ?? []), newComp];
+      setActiveMaskItemId(newComp.id);
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+        )
+      );
+      rebakeLayerMask(target.id, nextStack, true);
+      markDirty();
+    },
+    [
+      getTargetMaskLayer,
+      pushMaskUndo,
+      gradientDrawType,
+      gradientOp,
+      shapeKind,
+      shapeOp,
+      bezierOp,
+      ensureMaskItemCanvas,
+      baseImage.width,
+      baseImage.height,
+      rebakeLayerMask,
+      markDirty,
+    ]
+  );
+
+  const handleUpdateMaskComponent = useCallback(
+    (compId: string, patch: Record<string, unknown>, recordUndo = true) => {
+      if (!activeLayer) return;
+      if (recordUndo) pushMaskStackUndoDebounced(activeLayer.id, false);
+      const nextStack = (activeLayer.maskStack ?? []).map((m) =>
+        m.id === compId ? ({ ...m, ...patch } as MaskComponent) : m
+      );
+      setLayers((prev) =>
+        prev.map((l) => (l.id === activeLayer.id ? { ...l, maskStack: nextStack } : l))
+      );
+      rebakeLayerMask(activeLayer.id, nextStack, true);
+      markDirty();
+    },
+    [activeLayer, pushMaskStackUndoDebounced, rebakeLayerMask, markDirty]
+  );
+
+  const handleDeleteMaskComponent = useCallback(
+    (compId: string) => {
+      if (!activeLayer) return;
+      pushMaskUndo(activeLayer.id);
+      const nextStack = (activeLayer.maskStack ?? []).filter((m) => m.id !== compId);
+      setLayers((prev) =>
+        prev.map((l) => (l.id === activeLayer.id ? { ...l, maskStack: nextStack } : l))
+      );
+      if (activeMaskItemId === compId) {
+        setActiveMaskItemId(nextStack[nextStack.length - 1]?.id ?? null);
+      }
+      rebakeLayerMask(activeLayer.id, nextStack, true);
+      markDirty();
+    },
+    [activeLayer, pushMaskUndo, activeMaskItemId, rebakeLayerMask, markDirty]
+  );
+
+  const handleMoveMaskComponent = useCallback(
+    (compId: string, dir: 'up' | 'down') => {
+      if (!activeLayer) return;
+      const stack = activeLayer.maskStack ?? [];
+      const idx = stack.findIndex((m) => m.id === compId);
+      if (idx === -1) return;
+      const targetIdx = dir === 'up' ? idx + 1 : idx - 1;
+      if (targetIdx < 0 || targetIdx >= stack.length) return;
+      pushMaskUndo(activeLayer.id);
+      const nextStack = [...stack];
+      const [item] = nextStack.splice(idx, 1);
+      nextStack.splice(targetIdx, 0, item);
+      setLayers((prev) =>
+        prev.map((l) => (l.id === activeLayer.id ? { ...l, maskStack: nextStack } : l))
+      );
+      rebakeLayerMask(activeLayer.id, nextStack, true);
+      markDirty();
+    },
+    [activeLayer, pushMaskUndo, rebakeLayerMask, markDirty]
+  );
+
+  const handleCreateGradient = useCallback(
+    (startX: number, startY: number, endX: number, endY: number) => {
+      const target = getTargetMaskLayer();
+      if (!target) return;
+      pushMaskUndo(target.id);
+      const newGrad: MaskComponent = {
+        id: makeMaskComponentId(),
+        name: gradientDrawType === 'radial' ? 'Radial Gradient' : 'Linear Gradient',
+        kind: 'gradient',
+        op: gradientOp,
+        enabled: true,
+        invert: false,
+        feather: 0,
+        opacity: 1,
+        gradientType: gradientDrawType,
+        startX,
+        startY,
+        endX,
+        endY,
+        midpoint: 0.5,
+        reverse: false,
+      };
+      const nextStack = [...(target.maskStack ?? []), newGrad];
+      setActiveMaskItemId(newGrad.id);
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+        )
+      );
+      rebakeLayerMask(target.id, nextStack, true);
+      markDirty();
+    },
+    [getTargetMaskLayer, pushMaskUndo, gradientDrawType, gradientOp, rebakeLayerMask, markDirty]
+  );
+
+  const handleStartOrUpdateBezier = useCallback(
+    (nodes: BezierNode[], closed: boolean, createIfMissing = false) => {
+      const target = getTargetMaskLayer();
+      if (!target) return;
+      const stack = target.maskStack ?? [];
+      const cur =
+        (activeBezierItem && stack.some((m) => m.id === activeBezierItem.id)
+          ? activeBezierItem
+          : null);
+
+      if (cur && !createIfMissing) {
+        const nextStack = stack.map((m) =>
+          m.id === cur.id && m.kind === 'bezier' ? { ...m, nodes, closed } : m
+        );
+        setLayers((prev) =>
+          prev.map((l) =>
+            l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+          )
+        );
+        rebakeLayerMask(target.id, nextStack, true);
+        markDirty();
+      } else {
+        pushMaskUndo(target.id);
+        const newBez: MaskComponent = {
+          id: makeMaskComponentId(),
+          name: 'Bezier Curve',
+          kind: 'bezier',
+          op: bezierOp,
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+          nodes,
+          closed,
+        };
+        const nextStack = [...stack, newBez];
+        setActiveMaskItemId(newBez.id);
+        setLayers((prev) =>
+          prev.map((l) =>
+            l.id === target.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+          )
+        );
+        rebakeLayerMask(target.id, nextStack, true);
+        markDirty();
+      }
+    },
+    [getTargetMaskLayer, activeBezierItem, pushMaskUndo, bezierOp, rebakeLayerMask, markDirty]
+  );
+
+  const handleDeleteSelectedBezierNode = useCallback(() => {
+    if (!activeLayer || !activeBezierItem || !selectedBezierNodeId) return;
+    if (activeBezierItem.nodes.length <= 1) return;
+    pushMaskUndo(activeLayer.id);
+    const nextNodes = activeBezierItem.nodes.filter((n) => n.id !== selectedBezierNodeId);
+    const nextClosed = activeBezierItem.closed && nextNodes.length >= 3;
+    setSelectedBezierNodeId(nextNodes[nextNodes.length - 1]?.id ?? null);
+    handleStartOrUpdateBezier(nextNodes, nextClosed, false);
+  }, [activeLayer, activeBezierItem, selectedBezierNodeId, pushMaskUndo, handleStartOrUpdateBezier]);
+
+  const handleToggleSelectedBezierSmooth = useCallback(() => {
+    if (!activeLayer || !activeBezierItem || !selectedBezierNodeId) return;
+    pushMaskUndo(activeLayer.id);
+    const nextNodes = toggleBezierNodeSmooth(
+      activeBezierItem.nodes,
+      selectedBezierNodeId,
+      activeBezierItem.closed
+    );
+    handleStartOrUpdateBezier(nextNodes, activeBezierItem.closed, false);
+  }, [activeLayer, activeBezierItem, selectedBezierNodeId, pushMaskUndo, handleStartOrUpdateBezier]);
 
   const handleCopyMask = useCallback(() => {
     if (!activeLayer) return;
@@ -832,14 +1690,38 @@ export const App: React.FC = () => {
 
   const handlePasteMask = useCallback(() => {
     if (!activeLayer || !copiedMaskRef.current) return;
-    const mc = ensureMaskCanvas(activeLayer.id, baseImage.width, baseImage.height);
     pushMaskUndo(activeLayer.id);
-    pasteMaskCanvas(mc, copiedMaskRef.current);
+    const compId = makeMaskComponentId();
+    const ipc = ensureMaskItemCanvas(compId, baseImage.width, baseImage.height);
+    pasteMaskCanvas(ipc, copiedMaskRef.current);
+    const pastedComp: MaskComponent = {
+      id: compId,
+      name: 'Pasted Mask',
+      kind: 'paint',
+      op: 'add',
+      enabled: true,
+      invert: false,
+      feather: 0,
+      opacity: 1,
+    };
+    const nextStack = [...(activeLayer.maskStack ?? []), pastedComp];
+    setActiveMaskItemId(compId);
     setLayers((prev) =>
-      prev.map((l) => (l.id === activeLayer.id ? { ...l, maskEnabled: true } : l))
+      prev.map((l) =>
+        l.id === activeLayer.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+      )
     );
-    syncMaskToGpu(activeLayer.id);
-  }, [activeLayer, baseImage.width, baseImage.height, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]);
+    rebakeLayerMask(activeLayer.id, nextStack, true);
+    markDirty();
+  }, [
+    activeLayer,
+    pushMaskUndo,
+    ensureMaskItemCanvas,
+    baseImage.width,
+    baseImage.height,
+    rebakeLayerMask,
+    markDirty,
+  ]);
 
   const handleIsolateObject = useCallback(async () => {
     if (!activeLayer) return;
@@ -849,10 +1731,29 @@ export const App: React.FC = () => {
     try {
       pushMaskUndo(activeLayer.id);
       await isolateObjectInPreselection(baseImage.source, mc);
+      const compId = makeMaskComponentId();
+      const ipc = ensureMaskItemCanvas(compId, baseImage.width, baseImage.height);
+      pasteMaskCanvas(ipc, mc);
+      const nextStack: MaskComponent[] = [
+        {
+          id: compId,
+          name: 'Isolated Object',
+          kind: 'paint',
+          op: 'add',
+          enabled: true,
+          invert: false,
+          feather: 0,
+          opacity: 1,
+        },
+      ];
+      setActiveMaskItemId(compId);
       setLayers((prev) =>
-        prev.map((l) => (l.id === activeLayer.id ? { ...l, maskEnabled: true } : l))
+        prev.map((l) =>
+          l.id === activeLayer.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
+        )
       );
-      syncMaskToGpu(activeLayer.id);
+      rebakeLayerMask(activeLayer.id, nextStack, true);
+      markDirty();
       setAiStatus({
         type: 'ok',
         text: 'Object isolated inside your selection! (Ctrl+Z to undo)',
@@ -863,7 +1764,15 @@ export const App: React.FC = () => {
     } finally {
       setAiRefining(false);
     }
-  }, [activeLayer, baseImage, ensureMaskCanvas, pushMaskUndo, syncMaskToGpu]);
+  }, [
+    activeLayer,
+    baseImage,
+    ensureMaskCanvas,
+    ensureMaskItemCanvas,
+    pushMaskUndo,
+    rebakeLayerMask,
+    markDirty,
+  ]);
 
   // Layer management (creates a clean, empty FX layer with no random effects)
   const handleAddLayer = useCallback(() => {
@@ -883,13 +1792,57 @@ export const App: React.FC = () => {
       invertMask: false,
       maskFeather: 4,
       sourceImageId: null,
+      maskStack: [],
       transform: { ...DEFAULT_TRANSFORM },
       effects: { ...DEFAULT_EFFECTS },
     };
     setLayers((prev) => [...prev, newLayer]);
     setActiveLayerId(id);
+    setActiveMaskItemId(null);
     markDirty();
   }, [baseImage.width, baseImage.height, layers.length, markDirty]);
+
+  const handleAddSolidLayer = useCallback(
+    (initialColor = '#ff006e') => {
+      const id = makeLayerId();
+      const mc = createMaskCanvas(baseImage.width, baseImage.height, true);
+      maskCanvasesRef.current.set(id, mc);
+      engineRef.current?.uploadMask(id, mc);
+
+      const newLayer: EffectLayer = {
+        id,
+        name: `Color Fill ${layers.length + 1}`,
+        kind: 'solid',
+        visible: true,
+        opacity: 0.85,
+        blendMode: 'multiply',
+        maskEnabled: false,
+        invertMask: false,
+        maskFeather: 0,
+        sourceImageId: null,
+        solidColor: initialColor,
+        maskStack: [],
+        transform: { ...DEFAULT_TRANSFORM },
+        effects: { ...DEFAULT_EFFECTS },
+      };
+      setLayers((prev) => [...prev, newLayer]);
+      setActiveLayerId(id);
+      setActiveMaskItemId(null);
+      markDirty();
+    },
+    [baseImage.width, baseImage.height, layers.length, markDirty]
+  );
+
+  const handleUpdateSolidColor = useCallback(
+    (layerId: string, solidColor: string) => {
+      pushEffectsUndo(layerId, false);
+      setLayers((prev) =>
+        prev.map((l) => (l.id === layerId ? { ...l, solidColor } : l))
+      );
+      markDirty();
+    },
+    [pushEffectsUndo, markDirty]
+  );
 
   const handleAddImageFileAsLayer = useCallback(
     async (file: File) => {
@@ -913,15 +1866,17 @@ export const App: React.FC = () => {
         invertMask: false,
         maskFeather: 0,
         sourceImageId: asset.id,
+        maskStack: [],
         transform: { ...DEFAULT_TRANSFORM },
         effects: { ...DEFAULT_EFFECTS },
       };
       setLayers((prev) => [...prev, imgLayer]);
       setActiveLayerId(newLayerId);
-      setTool('transform');
+      setActiveMaskItemId(null);
+      handleSelectTool('transform');
       markDirty();
     },
-    [baseImage.width, baseImage.height, markDirty]
+    [baseImage.width, baseImage.height, handleSelectTool, markDirty]
   );
 
   const handleDuplicateLayer = useCallback(
@@ -945,16 +1900,35 @@ export const App: React.FC = () => {
         sourceImageId = newId;
       }
 
+      const dupMaskStack = (target.maskStack ?? []).map((item) => {
+        const nextCompId = makeMaskComponentId();
+        if (item.kind === 'paint') {
+          const srcItem = maskItemCanvasesRef.current.get(item.id);
+          const dupItem = createMaskCanvas(baseImage.width, baseImage.height, false);
+          if (srcItem) dupItem.getContext('2d')!.drawImage(srcItem, 0, 0);
+          maskItemCanvasesRef.current.set(nextCompId, dupItem);
+        }
+        return item.kind === 'bezier'
+          ? {
+              ...item,
+              id: nextCompId,
+              nodes: item.nodes.map((n) => ({ ...n, id: makeBezierNodeId() })),
+            }
+          : { ...item, id: nextCompId };
+      });
+
       const copy: EffectLayer = {
         ...target,
         id: newId,
         name: `${target.name} Copy`,
         sourceImageId,
+        maskStack: dupMaskStack,
         transform: { ...target.transform },
         effects: { ...target.effects },
       };
       setLayers((prev) => [...prev, copy]);
       setActiveLayerId(newId);
+      setActiveMaskItemId(dupMaskStack[dupMaskStack.length - 1]?.id ?? null);
       markDirty();
     },
     [layers, baseImage.width, baseImage.height, markDirty]
@@ -962,6 +1936,10 @@ export const App: React.FC = () => {
 
   const handleDeleteLayer = useCallback(
     (id: string) => {
+      const target = layersRef.current.find((l) => l.id === id);
+      for (const item of target?.maskStack ?? []) {
+        if (item.kind === 'paint') maskItemCanvasesRef.current.delete(item.id);
+      }
       maskCanvasesRef.current.delete(id);
       paintCanvasesRef.current.delete(id);
       undoStackRef.current.delete(id);
@@ -977,6 +1955,157 @@ export const App: React.FC = () => {
       markDirty();
     },
     [activeLayerId, markDirty]
+  );
+
+  const handleApplyCrop = useCallback(() => {
+    const oldW = baseImage.width;
+    const oldH = baseImage.height;
+    const cx = Math.max(0, Math.min(oldW - 32, Math.round(cropRect.x * oldW)));
+    const cy = Math.max(0, Math.min(oldH - 32, Math.round(cropRect.y * oldH)));
+    const cw = Math.max(32, Math.min(oldW - cx, Math.round(cropRect.w * oldW)));
+    const ch = Math.max(32, Math.min(oldH - cy, Math.round(cropRect.h * oldH)));
+    if (cw >= oldW && ch >= oldH) {
+      setTool(previousToolRef.current === 'crop' ? 'brush' : previousToolRef.current);
+      return;
+    }
+
+    const masksSnap = new Map<string, ImageData>();
+    maskCanvasesRef.current.forEach((c, id) => {
+      masksSnap.set(id, c.getContext('2d')!.getImageData(0, 0, c.width, c.height));
+    });
+    const itemPaintsSnap = new Map<string, ImageData>();
+    maskItemCanvasesRef.current.forEach((c, id) => {
+      itemPaintsSnap.set(id, c.getContext('2d')!.getImageData(0, 0, c.width, c.height));
+    });
+    const paintsSnap = new Map<string, ImageData>();
+    paintCanvasesRef.current.forEach((c, id) => {
+      paintsSnap.set(id, c.getContext('2d')!.getImageData(0, 0, c.width, c.height));
+    });
+    cropUndoStackRef.current.push({
+      ts: Date.now(),
+      baseImage,
+      layers: layersRef.current.map((l) => ({
+        ...l,
+        transform: { ...l.transform },
+        effects: { ...l.effects },
+        maskStack: cloneMaskStack(l.maskStack),
+      })),
+      masks: masksSnap,
+      maskItemPaints: itemPaintsSnap,
+      paints: paintsSnap,
+    });
+    if (cropUndoStackRef.current.length > 5) cropUndoStackRef.current.shift();
+    setCropUndoDepth(cropUndoStackRef.current.length);
+
+    const croppedBaseCanvas = cropCanvasRegion(baseImage.source, cx, cy, cw, ch);
+    const nextBase: ImageAsset = {
+      id: `base-crop-${Date.now()}`,
+      name: baseImage.name,
+      width: cw,
+      height: ch,
+      source: croppedBaseCanvas,
+      thumbnailUrl: croppedBaseCanvas.toDataURL('image/jpeg', 0.8),
+    };
+
+    maskCanvasesRef.current.forEach((mc, id) => {
+      maskCanvasesRef.current.set(id, cropCanvasRegion(mc, cx, cy, cw, ch, '#000000'));
+    });
+    maskItemCanvasesRef.current.forEach((ipc, id) => {
+      maskItemCanvasesRef.current.set(id, cropCanvasRegion(ipc, cx, cy, cw, ch, '#000000'));
+    });
+    paintCanvasesRef.current.forEach((pc, id) => {
+      paintCanvasesRef.current.set(id, cropCanvasRegion(pc, cx, cy, cw, ch));
+    });
+
+    const normCrop: CropRect = { x: cx / oldW, y: cy / oldH, w: cw / oldW, h: ch / oldH };
+    const updatedLayers = layersRef.current.map((l) => {
+      const remappedStack = remapMaskStackForCrop(l.maskStack, normCrop);
+      let nextTransform = l.transform;
+      if (l.kind === 'image' && l.sourceImageId && layerAssets[l.sourceImageId]) {
+        const asset = layerAssets[l.sourceImageId];
+        const oldFit = Math.min(oldW / asset.width, oldH / asset.height);
+        const newFit = Math.min(cw / asset.width, ch / asset.height);
+        nextTransform = {
+          ...l.transform,
+          scale: Number((l.transform.scale * (oldFit / Math.max(newFit, 0.0001))).toFixed(3)),
+          offsetX: Number((l.transform.offsetX * (oldW / cw)).toFixed(4)),
+          offsetY: Number((l.transform.offsetY * (oldH / ch)).toFixed(4)),
+          pivotX: Number((((l.transform.pivotX ?? 0.5) * oldW - cx) / cw).toFixed(4)),
+          pivotY: Number((((l.transform.pivotY ?? 0.5) * oldH - cy) / ch).toFixed(4)),
+        };
+      }
+      return { ...l, maskStack: remappedStack, transform: nextTransform };
+    });
+
+    setBaseImage(nextBase);
+    setLayers(updatedLayers);
+    setProjectLoadNonce((n) => n + 1);
+    setCropRect({ ...DEFAULT_CROP_RECT });
+    setTool(previousToolRef.current === 'crop' ? 'brush' : previousToolRef.current);
+    markDirty();
+  }, [baseImage, cropRect, layerAssets, markDirty]);
+
+  const handleCancelCrop = useCallback(() => {
+    setCropRect({ ...DEFAULT_CROP_RECT });
+    setTool(previousToolRef.current === 'crop' ? 'brush' : previousToolRef.current);
+  }, []);
+
+  const handleCancelBezier = useCallback(() => {
+    if (activeLayer && activeBezierItem && !activeBezierItem.closed) {
+      pushMaskUndo(activeLayer.id);
+      const nextStack = (activeLayer.maskStack ?? []).filter((m) => m.id !== activeBezierItem.id);
+      setLayers((prev) =>
+        prev.map((l) => (l.id === activeLayer.id ? { ...l, maskStack: nextStack } : l))
+      );
+      if (activeMaskItemId === activeBezierItem.id) {
+        setActiveMaskItemId(nextStack[nextStack.length - 1]?.id ?? null);
+      }
+      setSelectedBezierNodeId(null);
+      rebakeLayerMask(activeLayer.id, nextStack, true);
+      markDirty();
+      return;
+    }
+    if (selectedBezierNodeId) {
+      setSelectedBezierNodeId(null);
+      return;
+    }
+    setTool(previousToolRef.current === 'bezier' ? 'brush' : previousToolRef.current);
+  }, [
+    activeLayer,
+    activeBezierItem,
+    activeMaskItemId,
+    selectedBezierNodeId,
+    pushMaskUndo,
+    rebakeLayerMask,
+    markDirty,
+  ]);
+
+  const handleSetCropAspect = useCallback(
+    (aspect: number | null) => {
+      setCropAspect(aspect);
+      if (!aspect || aspect <= 0) return;
+      const cx = cropRect.x + cropRect.w / 2;
+      const cy = cropRect.y + cropRect.h / 2;
+      let pxW = cropRect.w * baseImage.width;
+      let pxH = pxW / aspect;
+      if (pxH > baseImage.height * 0.92) {
+        pxH = baseImage.height * 0.84;
+        pxW = pxH * aspect;
+      }
+      if (pxW > baseImage.width * 0.92) {
+        pxW = baseImage.width * 0.84;
+        pxH = pxW / aspect;
+      }
+      const nw = Math.max(0.08, Math.min(1, pxW / baseImage.width));
+      const nh = Math.max(0.08, Math.min(1, pxH / baseImage.height));
+      setCropRect({
+        x: Math.max(0, Math.min(1 - nw, cx - nw / 2)),
+        y: Math.max(0, Math.min(1 - nh, cy - nh / 2)),
+        w: nw,
+        h: nh,
+      });
+    },
+    [cropRect, baseImage.width, baseImage.height]
   );
 
   const handleMoveLayer = useCallback(
@@ -1026,6 +2155,42 @@ export const App: React.FC = () => {
       markDirty();
     },
     [activeLayerId, pushEffectsUndo, markDirty]
+  );
+
+  const handleSampleCanvasColor = useCallback(
+    (pt: { x: number; y: number }): string | null => {
+      const engine = engineRef.current;
+      if (engine) {
+        return engine.sampleRenderedColor(pt.x, pt.y).hex;
+      }
+      return samplePixelColor(baseImage.source, baseImage.width, baseImage.height, pt.x, pt.y).hex;
+    },
+    [baseImage]
+  );
+
+  const handleEyedropperPick = useCallback(
+    (pt: { x: number; y: number }) => {
+      if (!eyedropperTarget) return;
+      const hex = handleSampleCanvasColor(pt);
+      if (!hex) return;
+      if (eyedropperTarget.kind === 'solid') {
+        handleUpdateSolidColor(eyedropperTarget.layerId, hex);
+      } else if (eyedropperTarget.kind === 'pen') {
+        setPenColor(hex);
+        setPenErase(false);
+      } else if (eyedropperTarget.kind === 'halation') {
+        handleUpdateEffects({ halationColor: hex });
+      }
+      recordRecentColor(hex);
+      setEyedropperTarget(null);
+    },
+    [
+      eyedropperTarget,
+      handleSampleCanvasColor,
+      handleUpdateSolidColor,
+      handleUpdateEffects,
+      recordRecentColor,
+    ]
   );
 
   const handleApplyPreset = useCallback(
@@ -1111,10 +2276,17 @@ export const App: React.FC = () => {
         }
 
         const masks: Record<string, string> = {};
+        const maskItemPaints: Record<string, string> = {};
         const paints: Record<string, string> = {};
         for (const layer of layers) {
           const mc = maskCanvasesRef.current.get(layer.id);
           if (mc) masks[layer.id] = mc.toDataURL('image/png');
+          for (const item of layer.maskStack ?? []) {
+            if (item.kind === 'paint') {
+              const ipc = maskItemCanvasesRef.current.get(item.id);
+              if (ipc) maskItemPaints[item.id] = ipc.toDataURL('image/png');
+            }
+          }
           if (layer.kind === 'paint') {
             const pc = paintCanvasesRef.current.get(layer.id);
             if (pc) paints[layer.id] = pc.toDataURL('image/png');
@@ -1145,6 +2317,7 @@ export const App: React.FC = () => {
           baseTone: { ...baseTone },
           layers,
           masks,
+          maskItemPaints,
           paints,
           assets: serializedAssets,
         };
@@ -1186,10 +2359,15 @@ export const App: React.FC = () => {
 
   const resetProjectCanvases = () => {
     maskCanvasesRef.current.clear();
+    maskItemCanvasesRef.current.clear();
     paintCanvasesRef.current.clear();
     undoStackRef.current.clear();
+    cropUndoStackRef.current = [];
     setUndoDepth(0);
+    setCropUndoDepth(0);
     setSampledColor(null);
+    setActiveMaskItemId(null);
+    setSelectedBezierNodeId(null);
   };
 
   const handleCreateProjectFromAsset = useCallback((asset: ImageAsset) => {
@@ -1218,6 +2396,7 @@ export const App: React.FC = () => {
         invertMask: false,
         maskFeather: 4,
         sourceImageId: null,
+        maskStack: [],
         transform: { ...DEFAULT_TRANSFORM },
         effects: { ...DEFAULT_EFFECTS },
       },
@@ -1261,6 +2440,7 @@ export const App: React.FC = () => {
       };
     }
 
+    const migratedLayers: EffectLayer[] = [];
     for (const layer of record.layers) {
       const mc = createMaskCanvas(record.width, record.height, false);
       if (record.masks[layer.id]) {
@@ -1268,6 +2448,41 @@ export const App: React.FC = () => {
         mc.getContext('2d')!.drawImage(mImg, 0, 0, record.width, record.height);
       }
       maskCanvasesRef.current.set(layer.id, mc);
+
+      let maskStack = layer.maskStack ? cloneMaskStack(layer.maskStack) : undefined;
+      if (maskStack) {
+        for (const item of maskStack) {
+          if (item.kind === 'paint') {
+            const ipc = createMaskCanvas(record.width, record.height, false);
+            if (record.maskItemPaints?.[item.id]) {
+              const pImg = await loadDataUrlAsImage(record.maskItemPaints[item.id]);
+              ipc.getContext('2d')!.drawImage(pImg, 0, 0, record.width, record.height);
+            }
+            maskItemCanvasesRef.current.set(item.id, ipc);
+          }
+        }
+        if (maskStack.length > 0) {
+          compositeMaskStack(mc, maskStack, maskItemCanvasesRef.current, baseImgEl);
+        }
+      } else if (record.masks[layer.id] && !isMaskCanvasEmpty(mc)) {
+        const compId = makeMaskComponentId();
+        const ipc = copyMaskCanvas(mc);
+        maskItemCanvasesRef.current.set(compId, ipc);
+        maskStack = [
+          {
+            id: compId,
+            name: 'Painted Mask',
+            kind: 'paint',
+            op: 'add',
+            enabled: true,
+            invert: false,
+            feather: 0,
+            opacity: 1,
+          },
+        ];
+      } else {
+        maskStack = [];
+      }
 
       if (layer.kind === 'paint') {
         const pc = createPaintCanvas(record.width, record.height);
@@ -1277,6 +2492,13 @@ export const App: React.FC = () => {
         }
         paintCanvasesRef.current.set(layer.id, pc);
       }
+
+      migratedLayers.push({
+        ...layer,
+        maskStack,
+        transform: { ...DEFAULT_TRANSFORM, ...layer.transform },
+        effects: { ...DEFAULT_EFFECTS, ...layer.effects },
+      });
     }
 
     hasUserEditedRef.current = false;
@@ -1290,13 +2512,10 @@ export const App: React.FC = () => {
     setBaseImage(loadedBase);
     setLayerAssets(loadedAssets);
     setBaseTone({ ...DEFAULT_BASE_TONE, ...record.baseTone });
-    const migratedLayers = record.layers.map((l) => ({
-      ...l,
-      transform: { ...DEFAULT_TRANSFORM, ...l.transform },
-      effects: { ...DEFAULT_EFFECTS, ...l.effects },
-    }));
     setLayers(migratedLayers);
-    setActiveLayerId(migratedLayers.length > 0 ? migratedLayers[migratedLayers.length - 1].id : null);
+    const topLayer = migratedLayers.length > 0 ? migratedLayers[migratedLayers.length - 1] : null;
+    setActiveLayerId(topLayer?.id ?? null);
+    setActiveMaskItemId(topLayer?.maskStack?.[topLayer.maskStack.length - 1]?.id ?? null);
     setProjectLoadNonce((n) => n + 1);
     setViewMode('editor');
   }, []);
@@ -1431,21 +2650,59 @@ export const App: React.FC = () => {
         handleSaveProject();
         return;
       }
+      if (e.key === 'Enter') {
+        if (tool === 'crop') {
+          e.preventDefault();
+          handleApplyCrop();
+          return;
+        }
+        if (tool === 'bezier' && activeBezierItem && !activeBezierItem.closed && activeBezierItem.nodes.length >= 3) {
+          e.preventDefault();
+          if (activeLayerId) pushMaskUndo(activeLayerId);
+          handleStartOrUpdateBezier(activeBezierItem.nodes, true, false);
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        if (eyedropperTarget) {
+          e.preventDefault();
+          setEyedropperTarget(null);
+          return;
+        }
+        if (tool === 'crop') {
+          e.preventDefault();
+          handleCancelCrop();
+          return;
+        }
+        if (tool === 'bezier') {
+          e.preventDefault();
+          handleCancelBezier();
+          return;
+        }
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && tool === 'bezier' && selectedBezierNodeId) {
+        e.preventDefault();
+        handleDeleteSelectedBezierNode();
+        return;
+      }
       const k = e.key.toLowerCase();
       if (k === 'x') {
         if (tool === 'pen') {
           setPenErase((v) => !v);
         } else {
-          setTool((prev) => (prev === 'brush' ? 'eraser' : 'brush'));
+          handleSelectTool(tool === 'brush' ? 'eraser' : 'brush');
         }
-      } else if (k === 'b') setTool('brush');
-      else if (k === 'e') setTool('eraser');
-      else if (k === 's') setTool('shape');
-      else if (k === 'l') setTool('lasso');
-      else if (k === 'w') setTool('wand');
-      else if (k === 'p') setTool('pen');
-      else if (k === 'v') setTool('transform');
-      else if (k === 'h') setTool('pan');
+      } else if (k === 'b') handleSelectTool('brush');
+      else if (k === 'e') handleSelectTool('eraser');
+      else if (k === 's') handleSelectTool('shape');
+      else if (k === 'l') handleSelectTool('lasso');
+      else if (k === 'n') handleSelectTool('bezier');
+      else if (k === 'd') handleSelectTool('gradient');
+      else if (k === 'c') handleSelectTool(tool === 'crop' ? previousToolRef.current : 'crop');
+      else if (k === 'w') handleSelectTool('wand');
+      else if (k === 'p') handleSelectTool('pen');
+      else if (k === 'v') handleSelectTool('transform');
+      else if (k === 'h') handleSelectTool('pan');
       else if (k === 'm') setShowMaskOverlay((v) => !v);
       else if (k === 'g') setShowMaskOutline((v) => !v);
       else if (k === 'i') handleMaskInvertPixels();
@@ -1466,7 +2723,24 @@ export const App: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [viewMode, tool, handleUndo, handleMaskInvertPixels, handleSaveProject]);
+  }, [
+    viewMode,
+    tool,
+    eyedropperTarget,
+    activeLayerId,
+    activeBezierItem,
+    selectedBezierNodeId,
+    handleUndo,
+    handleMaskInvertPixels,
+    handleSaveProject,
+    handleSelectTool,
+    handleApplyCrop,
+    handleCancelCrop,
+    handleCancelBezier,
+    handleStartOrUpdateBezier,
+    handleDeleteSelectedBezierNode,
+    pushMaskUndo,
+  ]);
 
   const confirmModalEl = (
     <ConfirmModal
@@ -1597,6 +2871,14 @@ export const App: React.FC = () => {
             <SplitSquareHorizontal size={13} /> Compare
           </button>
 
+          <button
+            className={`btn ${tool === 'crop' ? 'active' : ''}`}
+            onClick={() => handleSelectTool(tool === 'crop' ? previousToolRef.current : 'crop')}
+            title="Crop Document (C)"
+          >
+            <Crop size={13} /> Crop
+          </button>
+
           <div className="topbar-divider" />
 
           <button
@@ -1629,11 +2911,42 @@ export const App: React.FC = () => {
       <main className="workspace">
         <LeftPanel
           tool={tool}
-          setTool={setTool}
+          setTool={handleSelectTool}
           shapeKind={shapeKind}
           setShapeKind={setShapeKind}
-          shapeSubtract={shapeSubtract}
-          setShapeSubtract={setShapeSubtract}
+          shapeOp={shapeOp}
+          setShapeOp={setShapeOp}
+          gradientDrawType={gradientDrawType}
+          setGradientDrawType={setGradientDrawType}
+          gradientOp={gradientOp}
+          setGradientOp={setGradientOp}
+          bezierOp={bezierOp}
+          setBezierOp={setBezierOp}
+          activeGradient={activeGradientItem}
+          activeBezier={activeBezierItem}
+          selectedBezierNodeId={selectedBezierNodeId}
+          onCreateBezierPreset={(preset) => handleAddMaskComponent('bezier', preset)}
+          onStartNewBezier={() => handleAddMaskComponent('bezier')}
+          onCloseBezierPath={() => {
+            if (activeLayerId && activeBezierItem && activeBezierItem.nodes.length >= 3) {
+              pushMaskUndo(activeLayerId);
+              handleStartOrUpdateBezier(activeBezierItem.nodes, true, false);
+            }
+          }}
+          onToggleBezierSmooth={handleToggleSelectedBezierSmooth}
+          onDeleteBezierNode={handleDeleteSelectedBezierNode}
+          onCancelBezier={handleCancelBezier}
+          recentColors={recentColors}
+          onCommitRecentColor={recordRecentColor}
+          eyedropperTarget={eyedropperTarget}
+          setEyedropperTarget={setEyedropperTarget}
+          cropRect={cropRect}
+          imageWidth={baseImage.width}
+          imageHeight={baseImage.height}
+          cropAspect={cropAspect}
+          setCropAspect={handleSetCropAspect}
+          onApplyCrop={handleApplyCrop}
+          onCancelCrop={handleCancelCrop}
           brushSize={brushSize}
           setBrushSize={setBrushSize}
           brushHardness={brushHardness}
@@ -1661,8 +2974,15 @@ export const App: React.FC = () => {
           basePhotoName={baseImage.name}
           layers={layers}
           activeLayerId={activeLayerId}
-          setActiveLayerId={setActiveLayerId}
+          setActiveLayerId={(id) => {
+            setActiveLayerId(id);
+            const nextLayer = id ? layers.find((l) => l.id === id) : undefined;
+            const lastItem = nextLayer?.maskStack?.[nextLayer.maskStack.length - 1];
+            setActiveMaskItemId(lastItem?.id ?? null);
+            setSelectedBezierNodeId(null);
+          }}
           onAddLayer={handleAddLayer}
+          onAddSolidLayer={() => handleAddSolidLayer('#ff006e')}
           onAddImageLayer={() => imageLayerUploadInputRef.current?.click()}
           onDuplicateLayer={handleDuplicateLayer}
           onDeleteLayer={handleDeleteLayer}
@@ -1672,6 +2992,12 @@ export const App: React.FC = () => {
             if (activeLayerId) pushTransformUndo(activeLayerId);
           }}
           onUpdateLayerTransform={handleUpdateLayerTransform}
+          activeMaskItemId={activeMaskItem?.id ?? null}
+          setActiveMaskItemId={setActiveMaskItemId}
+          onAddMaskComponent={handleAddMaskComponent}
+          onUpdateMaskComponent={handleUpdateMaskComponent}
+          onDeleteMaskComponent={handleDeleteMaskComponent}
+          onMoveMaskComponent={handleMoveMaskComponent}
           onMaskFill={handleMaskFill}
           onMaskInvertPixels={handleMaskInvertPixels}
           onMaskAutoLuma={handleMaskAutoLuma}
@@ -1679,7 +3005,7 @@ export const App: React.FC = () => {
           onPasteMask={handlePasteMask}
           hasCopiedMask={hasCopiedMask}
           onUndo={handleUndo}
-          canUndo={undoDepth > 0}
+          canUndo={undoDepth > 0 || cropUndoDepth > 0}
         />
 
         <CanvasStage
@@ -1692,7 +3018,9 @@ export const App: React.FC = () => {
           setPan={setPan}
           tool={tool}
           shapeKind={shapeKind}
-          shapeSubtract={shapeSubtract}
+          shapeOp={shapeOp}
+          gradientOp={gradientOp}
+          bezierOp={bezierOp}
           brushSize={brushSize}
           penSize={penSize}
           penColor={penColor}
@@ -1701,6 +3029,35 @@ export const App: React.FC = () => {
           splitX={splitX}
           setSplitX={setSplitX}
           spaceHeld={spaceHeld}
+          eyedropperActive={Boolean(eyedropperTarget)}
+          onSampleLiveColor={handleSampleCanvasColor}
+          onEyedropperPick={handleEyedropperPick}
+          onCancelEyedropper={() => setEyedropperTarget(null)}
+          onCancelBezier={handleCancelBezier}
+          cropRect={cropRect}
+          cropAspect={cropAspect}
+          onChangeCropRect={setCropRect}
+          onApplyCrop={handleApplyCrop}
+          onCancelCrop={handleCancelCrop}
+          activeGradient={activeGradientItem}
+          onGradientDragStart={() => {
+            if (activeLayerId) pushMaskUndo(activeLayerId);
+          }}
+          onGradientUpdate={(patch) => {
+            if (activeGradientItem) {
+              handleUpdateMaskComponent(activeGradientItem.id, patch, false);
+            }
+          }}
+          onCreateGradient={handleCreateGradient}
+          activeBezier={activeBezierItem}
+          selectedBezierNodeId={selectedBezierNodeId}
+          setSelectedBezierNodeId={setSelectedBezierNodeId}
+          onBezierMutateStart={() => {
+            if (activeLayerId) pushMaskUndo(activeLayerId);
+          }}
+          onBezierUpdate={(nodes, closed, createIfMissing) =>
+            handleStartOrUpdateBezier(nodes, closed, createIfMissing)
+          }
           activeTransform={activeLayer?.transform ?? null}
           activeLayerSourceSize={
             activeLayer?.kind === 'image' && activeLayer.sourceImageId && layerAssets[activeLayer.sourceImageId]
@@ -1718,7 +3075,9 @@ export const App: React.FC = () => {
           }}
           onStrokeStart={handleStrokeStart}
           onStrokeMove={handleStrokeMove}
-          onStrokeEnd={() => {}}
+          onStrokeEnd={() => {
+            activeStrokePaintRef.current = null;
+          }}
           onPenStart={handlePenStart}
           onPenMove={handlePenMove}
           onPenEnd={() => {
@@ -1750,7 +3109,12 @@ export const App: React.FC = () => {
             markDirty();
           }}
           presets={allPresets}
+          recentColors={recentColors}
+          onCommitRecentColor={recordRecentColor}
+          eyedropperTarget={eyedropperTarget}
+          setEyedropperTarget={setEyedropperTarget}
           onUpdateEffects={handleUpdateEffects}
+          onUpdateSolidColor={handleUpdateSolidColor}
           onApplyPreset={handleApplyPreset}
           onSaveCustomPreset={handleSaveCustomPreset}
           onDeleteCustomPreset={handleDeleteCustomPreset}
