@@ -51,7 +51,7 @@ interface BezierDragState {
 }
 
 interface CanvasStageProps {
-  canvasRef: React.RefObject<HTMLCanvasElement>;
+  canvasRef: React.RefObject<HTMLCanvasElement | null>;
   imageWidth: number;
   imageHeight: number;
   zoom: number;

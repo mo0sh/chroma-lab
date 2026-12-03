@@ -4,18 +4,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-CHROMA//LAB is a client-only, in-browser image editor (React 18 + TypeScript + Vite) for layered WebGL2 shader effects, composable masks, and negative-film looks. There is no backend: everything (rendering, AI segmentation, persistence) runs in the browser.
+CHROMA//LAB is a client-only, in-browser image editor (React 19 + TypeScript + Vite) for layered WebGL2 shader effects, composable masks, and negative-film looks. There is no backend: everything (rendering, AI segmentation, persistence) runs in the browser.
 
 ## Commands
 
 ```powershell
 npm install
 npm run dev       # Vite dev server on :5173 (falls back to next free port)
+npm test          # vitest run (pure modules only)
 npm run build     # tsc type-check (noEmit) + vite build → dist/
 npm run preview   # serve the production build
 ```
 
-There is no test runner and no linter configured. `npm run build` (specifically its `tsc` step, `strict: true`) is the only automated correctness check — run it after changes.
+`npm test` runs Vitest (`src/**/*.test.ts`, node environment, pure modules only — no DOM/WebGL). No linter is configured. `npm run build` (specifically its `tsc` step, `strict: true`) is the type check — run it after changes.
 
 ## Architecture
 
