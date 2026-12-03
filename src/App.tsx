@@ -14,7 +14,6 @@ import {
 } from 'lucide-react';
 import {
   BezierNode,
-  BlendMode,
   CropRect,
   DEFAULT_BASE_TONE,
   DEFAULT_EFFECTS,
@@ -39,6 +38,8 @@ import { createRenderScheduler, type RenderScheduler } from './editor/render/sch
 import { editorStore, useEditor, starterSamples, INITIAL_MASK_ITEM_ID } from './editor/appStore';
 import { DOCUMENT_KEYS, VIEW_KEYS } from './editor/store';
 import { releaseAssetUrl, texturesForLayer } from './editor/assets';
+import { createHistory, type History } from './editor/history/history';
+import { cloneMaskStack, createAppHistoryHandlers, HISTORY_KINDS } from './editor/history/appHandlers';
 import {
   clearPaintCanvas,
   copyMaskCanvas,
@@ -85,37 +86,8 @@ const LAST_PROJECT_KEY = 'chromalab.lastProjectId.v1';
 const RECENT_COLORS_KEY = 'chromalab.recentColors.v1';
 const DEFAULT_CROP_RECT: CropRect = { x: 0.08, y: 0.08, w: 0.84, h: 0.84 };
 
-type UndoEntry =
-  | { kind: 'mask'; ts: number; data: ImageData }
-  | {
-      kind: 'maskStack';
-      ts: number;
-      maskStack: MaskComponent[];
-      maskEnabled: boolean;
-      invertMask: boolean;
-      itemPaints: Record<string, ImageData>;
-    }
-  | { kind: 'paint'; ts: number; data: ImageData }
-  | { kind: 'transform'; ts: number; data: LayerTransform }
-  | { kind: 'effects'; ts: number; effects: EffectParams; blendMode: BlendMode; solidColor?: string };
-
-interface CropUndoEntry {
-  ts: number;
-  baseImage: ImageAsset;
-  layers: EffectLayer[];
-  masks: Map<string, ImageData>;
-  maskItemPaints: Map<string, ImageData>;
-  paints: Map<string, ImageData>;
-}
-
-function cloneMaskStack(stack: MaskComponent[] | undefined): MaskComponent[] {
-  if (!stack) return [];
-  return stack.map((item) =>
-    item.kind === 'bezier'
-      ? { ...item, nodes: item.nodes.map((n) => ({ ...n })) }
-      : { ...item }
-  );
-}
+/** Budget for the document-wide undo/redo history (256 MiB of snapshot bytes). */
+const HISTORY_BUDGET_BYTES = 268_435_456;
 
 interface ConfirmDialogState {
   title: string;
@@ -289,7 +261,6 @@ export const App: React.FC = () => {
   // Crop Tool state
   const [cropRect, setCropRect] = useState<CropRect>({ ...DEFAULT_CROP_RECT });
   const [cropAspect, setCropAspect] = useState<number | null>(null);
-  const [cropUndoDepth, setCropUndoDepth] = useState(0);
 
   // Color Pen tool state
   const [penColor, setPenColor] = useState('#ff006e');
@@ -313,7 +284,8 @@ export const App: React.FC = () => {
   } | null>(null);
 
   const [spaceHeld, setSpaceHeld] = useState(false);
-  const [undoDepth, setUndoDepth] = useState(0);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
   const [hasCopiedMask, setHasCopiedMask] = useState(false);
   const [activeMaskEmpty, setActiveMaskEmpty] = useState(false);
 
@@ -331,10 +303,7 @@ export const App: React.FC = () => {
   const activeStrokePaintRef = useRef<{ compId: string; erasePixels: boolean } | null>(null);
   const activePenLayerIdRef = useRef<string | null>(null);
   const previousToolRef = useRef<MaskTool>('brush');
-  const undoStackRef = useRef<Map<string, UndoEntry[]>>(new Map());
-  const cropUndoStackRef = useRef<CropUndoEntry[]>([]);
-  const lastEffectUndoTsRef = useRef<number>(0);
-  const lastMaskUndoTsRef = useRef<number>(0);
+  const historyRef = useRef<History | null>(null);
   const hasUserEditedRef = useRef(false);
   const saveFeedbackTimerRef = useRef<number | null>(null);
   const copiedMaskRef = useRef<HTMLCanvasElement | null>(null);
@@ -344,6 +313,32 @@ export const App: React.FC = () => {
     hasUserEditedRef.current = true;
     setDirtyTick((t) => t + 1);
   }, []);
+
+  // Latest rebakeLayerMask (it closes over activeLayerId), for the history handlers.
+  const rebakeRef = useRef<(layerId: string, stack: MaskComponent[]) => void>(() => {});
+
+  // One document-wide undo/redo history; cleared in resetProjectCanvases on project switch.
+  if (!historyRef.current) {
+    historyRef.current = createHistory({
+      budgetBytes: HISTORY_BUDGET_BYTES,
+      handlers: createAppHistoryHandlers({
+        store: editorStore,
+        maskCanvases: maskCanvasesRef.current,
+        maskItemCanvases: maskItemCanvasesRef.current,
+        paintCanvases: paintCanvasesRef.current,
+        getEngine: () => engineRef.current,
+        requestComposite: () => schedulerRef.current?.invalidateComposite(),
+        rebakeLayerMask: (layerId, stack) => rebakeRef.current(layerId, stack),
+        bumpProjectLoadNonce: () => setProjectLoadNonce((n) => n + 1),
+      }),
+      onChange: ({ canUndo: u, canRedo: r, pushed }) => {
+        setCanUndo(u);
+        setCanRedo(r);
+        if (pushed) markDirty();
+      },
+    });
+  }
+  const docHistory = historyRef.current;
 
   const activeLayer = useMemo(
     () => (activeLayerId ? layers.find((l) => l.id === activeLayerId) : undefined),
@@ -603,111 +598,60 @@ export const App: React.FC = () => {
     schedulerRef.current?.setAnimating(shouldAnimate);
   }, [viewMode, showMaskOutline, activeLayer?.maskEnabled, activeLayer?.invertMask, activeMaskEmpty]);
 
-  const computeUndoDepth = useCallback((layerId: string | null) => {
-    if (!layerId) return 0;
-    return undoStackRef.current.get(layerId)?.length ?? 0;
-  }, []);
-
-  useEffect(() => {
-    setUndoDepth(computeUndoDepth(activeLayerId));
-    if (activeLayerId) {
-      const mc = maskCanvasesRef.current.get(activeLayerId);
+  const refreshActiveMaskEmpty = useCallback((layerId: string | null) => {
+    if (layerId) {
+      const mc = maskCanvasesRef.current.get(layerId);
       setActiveMaskEmpty(mc ? isMaskCanvasEmpty(mc) : true);
     } else {
       setActiveMaskEmpty(false);
     }
-  }, [activeLayerId, computeUndoDepth]);
+  }, []);
 
-  const pushUndoEntry = useCallback(
-    (layerId: string, entry: UndoEntry) => {
-      const stack = undoStackRef.current.get(layerId) ?? [];
-      stack.push(entry);
-      if (stack.length > 30) stack.shift();
-      undoStackRef.current.set(layerId, stack);
-      setUndoDepth(stack.length);
-    },
-    []
-  );
+  useEffect(() => {
+    refreshActiveMaskEmpty(activeLayerId);
+  }, [activeLayerId, refreshActiveMaskEmpty]);
 
   const pushMaskUndo = useCallback(
     (layerId: string) => {
-      const mc = maskCanvasesRef.current.get(layerId);
-      const target = editorStore.getState().layers.find((l) => l.id === layerId);
-      if (target) {
-        const itemPaints: Record<string, ImageData> = {};
-        for (const item of target.maskStack ?? []) {
-          if (item.kind === 'paint') {
-            const pc = maskItemCanvasesRef.current.get(item.id);
-            if (pc) {
-              itemPaints[item.id] = pc.getContext('2d')!.getImageData(0, 0, pc.width, pc.height);
-            }
-          }
-        }
-        pushUndoEntry(layerId, {
-          kind: 'maskStack',
-          ts: Date.now(),
-          maskStack: cloneMaskStack(target.maskStack),
-          maskEnabled: target.maskEnabled,
-          invertMask: target.invertMask,
-          itemPaints,
-        });
-        return;
-      }
-      if (!mc) return;
-      const snap = mc.getContext('2d')!.getImageData(0, 0, mc.width, mc.height);
-      pushUndoEntry(layerId, { kind: 'mask', ts: Date.now(), data: snap });
+      const exists = editorStore.getState().layers.some((l) => l.id === layerId);
+      docHistory.push(exists ? HISTORY_KINDS.maskStack : HISTORY_KINDS.mask, layerId);
     },
-    [pushUndoEntry]
+    [docHistory]
   );
 
   const pushMaskStackUndoDebounced = useCallback(
     (layerId: string, force = false) => {
-      const now = Date.now();
-      if (!force && now - lastMaskUndoTsRef.current < 650) return;
-      lastMaskUndoTsRef.current = now;
-      pushMaskUndo(layerId);
+      if (force) pushMaskUndo(layerId);
+      else docHistory.pushCoalesced(HISTORY_KINDS.maskStack, layerId, 650);
     },
-    [pushMaskUndo]
+    [docHistory, pushMaskUndo]
   );
 
   const pushPaintUndo = useCallback(
     (layerId: string) => {
-      const pc = paintCanvasesRef.current.get(layerId);
-      if (!pc) return;
-      const snap = pc.getContext('2d')!.getImageData(0, 0, pc.width, pc.height);
-      pushUndoEntry(layerId, { kind: 'paint', ts: Date.now(), data: snap });
+      docHistory.push(HISTORY_KINDS.paint, layerId);
     },
-    [pushUndoEntry]
+    [docHistory]
   );
 
   const pushTransformUndo = useCallback(
     (layerId: string) => {
-      const target = editorStore.getState().layers.find((l) => l.id === layerId);
-      if (!target) return;
-      pushUndoEntry(layerId, { kind: 'transform', ts: Date.now(), data: { ...target.transform } });
+      docHistory.push(HISTORY_KINDS.transform, layerId);
     },
-    [pushUndoEntry]
+    [docHistory]
   );
 
   const pushEffectsUndo = useCallback(
     (layerId: string, force = false) => {
-      const now = Date.now();
-      if (!force && now - lastEffectUndoTsRef.current < 700) {
-        return;
-      }
-      const target = editorStore.getState().layers.find((l) => l.id === layerId);
-      if (!target) return;
-      lastEffectUndoTsRef.current = now;
-      pushUndoEntry(layerId, {
-        kind: 'effects',
-        ts: now,
-        effects: { ...target.effects },
-        blendMode: target.blendMode,
-        solidColor: target.solidColor,
-      });
+      if (force) docHistory.push(HISTORY_KINDS.effects, layerId);
+      else docHistory.pushCoalesced(HISTORY_KINDS.effects, layerId, 700);
     },
-    [pushUndoEntry]
+    [docHistory]
   );
+
+  const pushLayerListUndo = useCallback(() => {
+    docHistory.push(HISTORY_KINDS.layerList, 'document');
+  }, [docHistory]);
 
   const rebakeLayerMask = useCallback(
     (layerId: string, stack: MaskComponent[], upload = true) => {
@@ -733,110 +677,39 @@ export const App: React.FC = () => {
     },
     [ensureMaskCanvas, ensureMaskItemCanvas, activeLayerId, requestComposite]
   );
+  rebakeRef.current = (layerId, stack) => rebakeLayerMask(layerId, stack, true);
+
+  /** UI follow-up after an undo/redo step was applied: tool, selection and mask-empty state. */
+  const afterHistoryStep = useCallback(
+    (step: { kind: string; target: string }, prevActiveLayerId: string | null) => {
+      if (step.kind === HISTORY_KINDS.crop) {
+        setTool((cur) => (cur === 'crop' ? previousToolRef.current : cur));
+      }
+      const s = editorStore.getState();
+      const activeId = s.activeLayerId;
+      if (activeId !== prevActiveLayerId) {
+        const nextLayer = activeId ? s.layers.find((l) => l.id === activeId) : undefined;
+        const lastItem = nextLayer?.maskStack?.[nextLayer.maskStack.length - 1];
+        setActiveMaskItemId(lastItem?.id ?? null);
+        setSelectedBezierNodeId(null);
+      }
+      refreshActiveMaskEmpty(activeId);
+      markDirty();
+    },
+    [refreshActiveMaskEmpty, markDirty]
+  );
 
   const handleUndo = useCallback(() => {
-    const layerStack = activeLayerId ? undoStackRef.current.get(activeLayerId) : undefined;
-    const topLayer = layerStack && layerStack.length > 0 ? layerStack[layerStack.length - 1] : null;
-    const topCrop =
-      cropUndoStackRef.current.length > 0
-        ? cropUndoStackRef.current[cropUndoStackRef.current.length - 1]
-        : null;
+    const prevActive = editorStore.getState().activeLayerId;
+    const step = docHistory.undo();
+    if (step) afterHistoryStep(step, prevActive);
+  }, [docHistory, afterHistoryStep]);
 
-    if (topCrop && (!topLayer || topCrop.ts >= topLayer.ts)) {
-      const cropSnap = cropUndoStackRef.current.pop()!;
-      setCropUndoDepth(cropUndoStackRef.current.length);
-      const oldW = cropSnap.baseImage.width;
-      const oldH = cropSnap.baseImage.height;
-
-      maskCanvasesRef.current.clear();
-      cropSnap.masks.forEach((imgData, id) => {
-        const mc = createMaskCanvas(oldW, oldH, false);
-        mc.getContext('2d')!.putImageData(imgData, 0, 0);
-        maskCanvasesRef.current.set(id, mc);
-      });
-      maskItemCanvasesRef.current.clear();
-      cropSnap.maskItemPaints.forEach((imgData, id) => {
-        const mc = createMaskCanvas(oldW, oldH, false);
-        mc.getContext('2d')!.putImageData(imgData, 0, 0);
-        maskItemCanvasesRef.current.set(id, mc);
-      });
-      paintCanvasesRef.current.clear();
-      cropSnap.paints.forEach((imgData, id) => {
-        const pc = createPaintCanvas(oldW, oldH);
-        pc.getContext('2d')!.putImageData(imgData, 0, 0);
-        paintCanvasesRef.current.set(id, pc);
-      });
-
-      setBaseImage(cropSnap.baseImage);
-      setLayers(cropSnap.layers);
-      setProjectLoadNonce((n) => n + 1);
-      setTool((cur) => (cur === 'crop' ? previousToolRef.current : cur));
-      markDirty();
-      return;
-    }
-
-    if (!activeLayerId || !layerStack || layerStack.length === 0) return;
-
-    const entry = layerStack.pop()!;
-    setUndoDepth(layerStack.length);
-
-    if (entry.kind === 'mask') {
-      const mc = maskCanvasesRef.current.get(activeLayerId);
-      if (mc) {
-        mc.getContext('2d')!.putImageData(entry.data, 0, 0);
-        engineRef.current?.uploadMask(activeLayerId, mc);
-        setActiveMaskEmpty(isMaskCanvasEmpty(mc));
-        requestComposite();
-      }
-    } else if (entry.kind === 'maskStack') {
-      const bi = editorStore.getState().baseImage;
-      for (const [itemId, imgData] of Object.entries(entry.itemPaints)) {
-        const ipc = ensureMaskItemCanvas(itemId, bi.width, bi.height);
-        ipc.getContext('2d')!.putImageData(imgData, 0, 0);
-      }
-      const restoredStack = cloneMaskStack(entry.maskStack);
-      setLayers((prev) =>
-        prev.map((l) =>
-          l.id === activeLayerId
-            ? {
-                ...l,
-                maskStack: restoredStack,
-                maskEnabled: entry.maskEnabled,
-                invertMask: entry.invertMask,
-              }
-            : l
-        )
-      );
-      rebakeLayerMask(activeLayerId, restoredStack, true);
-    } else if (entry.kind === 'paint') {
-      const pc = paintCanvasesRef.current.get(activeLayerId);
-      if (pc) {
-        pc.getContext('2d')!.putImageData(entry.data, 0, 0);
-        engineRef.current?.uploadImage(activeLayerId, pc);
-        requestComposite();
-      }
-    } else if (entry.kind === 'transform') {
-      setLayers((prev) =>
-        prev.map((l) =>
-          l.id === activeLayerId ? { ...l, transform: { ...entry.data } } : l
-        )
-      );
-    } else if (entry.kind === 'effects') {
-      setLayers((prev) =>
-        prev.map((l) =>
-          l.id === activeLayerId
-            ? {
-                ...l,
-                effects: { ...entry.effects },
-                blendMode: entry.blendMode,
-                ...(entry.solidColor !== undefined ? { solidColor: entry.solidColor } : {}),
-              }
-            : l
-        )
-      );
-    }
-    markDirty();
-  }, [activeLayerId, ensureMaskItemCanvas, rebakeLayerMask, requestComposite, markDirty]);
+  const handleRedo = useCallback(() => {
+    const prevActive = editorStore.getState().activeLayerId;
+    const step = docHistory.redo();
+    if (step) afterHistoryStep(step, prevActive);
+  }, [docHistory, afterHistoryStep]);
 
   const syncMaskToGpu = useCallback(
     (layerId: string) => {
@@ -997,6 +870,7 @@ export const App: React.FC = () => {
       if (activeLayer && activeLayer.kind === 'paint') {
         targetId = activeLayer.id;
       } else {
+        pushLayerListUndo();
         targetId = makeLayerId();
         const mc = createMaskCanvas(baseImage.width, baseImage.height, true);
         maskCanvasesRef.current.set(targetId, mc);
@@ -1038,6 +912,7 @@ export const App: React.FC = () => {
       baseImage.width,
       baseImage.height,
       ensurePaintCanvas,
+      pushLayerListUndo,
       pushPaintUndo,
       penSize,
       penColor,
@@ -1766,6 +1641,7 @@ export const App: React.FC = () => {
 
   // Layer management (creates a clean, empty FX layer with no random effects)
   const handleAddLayer = useCallback(() => {
+    pushLayerListUndo();
     const id = makeLayerId();
     const mc = createMaskCanvas(baseImage.width, baseImage.height, false);
     maskCanvasesRef.current.set(id, mc);
@@ -1790,10 +1666,11 @@ export const App: React.FC = () => {
     setActiveLayerId(id);
     setActiveMaskItemId(null);
     markDirty();
-  }, [baseImage.width, baseImage.height, layers.length, markDirty]);
+  }, [baseImage.width, baseImage.height, layers.length, pushLayerListUndo, markDirty]);
 
   const handleAddSolidLayer = useCallback(
     (initialColor = '#ff006e') => {
+      pushLayerListUndo();
       const id = makeLayerId();
       const mc = createMaskCanvas(baseImage.width, baseImage.height, true);
       maskCanvasesRef.current.set(id, mc);
@@ -1820,7 +1697,7 @@ export const App: React.FC = () => {
       setActiveMaskItemId(null);
       markDirty();
     },
-    [baseImage.width, baseImage.height, layers.length, markDirty]
+    [baseImage.width, baseImage.height, layers.length, pushLayerListUndo, markDirty]
   );
 
   const handleUpdateSolidColor = useCallback(
@@ -1837,6 +1714,7 @@ export const App: React.FC = () => {
   const handleAddImageFileAsLayer = useCallback(
     async (file: File) => {
       const asset = await loadFileAsImageAsset(file, Math.max(baseImage.width, baseImage.height, 1800));
+      pushLayerListUndo();
       engineRef.current?.uploadImage(asset.id, asset.source);
       setLayerAssets((prev) => ({ ...prev, [asset.id]: asset }));
 
@@ -1866,13 +1744,14 @@ export const App: React.FC = () => {
       handleSelectTool('transform');
       markDirty();
     },
-    [baseImage.width, baseImage.height, handleSelectTool, markDirty]
+    [baseImage.width, baseImage.height, handleSelectTool, pushLayerListUndo, markDirty]
   );
 
   const handleDuplicateLayer = useCallback(
     (id: string) => {
       const target = layers.find((l) => l.id === id);
       if (!target) return;
+      pushLayerListUndo();
       const newId = makeLayerId();
       const srcMask = maskCanvasesRef.current.get(id);
       const dupMask = createMaskCanvas(baseImage.width, baseImage.height, false);
@@ -1921,24 +1800,24 @@ export const App: React.FC = () => {
       setActiveMaskItemId(dupMaskStack[dupMaskStack.length - 1]?.id ?? null);
       markDirty();
     },
-    [layers, baseImage.width, baseImage.height, markDirty]
+    [layers, baseImage.width, baseImage.height, pushLayerListUndo, markDirty]
   );
 
   const handleDeleteLayer = useCallback(
     (id: string) => {
       const target = editorStore.getState().layers.find((l) => l.id === id);
-      for (const item of target?.maskStack ?? []) {
+      if (!target) return;
+      // Capture before the canvases leave the maps: the snapshot holds references to them.
+      pushLayerListUndo();
+      for (const item of target.maskStack ?? []) {
         if (item.kind === 'paint') maskItemCanvasesRef.current.delete(item.id);
       }
       maskCanvasesRef.current.delete(id);
       paintCanvasesRef.current.delete(id);
-      undoStackRef.current.delete(id);
-      if (target) {
-        // Free GPU textures only; keep the asset + its URL so undo can restore the layer.
-        const tex = texturesForLayer(target, editorStore.getState().layers);
-        engineRef.current?.deleteMask(tex.maskId);
-        for (const imageId of tex.imageIds) engineRef.current?.deleteImage(imageId);
-      }
+      // Free GPU textures only; keep the asset + its URL so undo can restore the layer.
+      const tex = texturesForLayer(target, editorStore.getState().layers);
+      engineRef.current?.deleteMask(tex.maskId);
+      for (const imageId of tex.imageIds) engineRef.current?.deleteImage(imageId);
       setLayers((prev) => {
         const next = prev.filter((l) => l.id !== id);
         if (activeLayerId === id) {
@@ -1948,7 +1827,7 @@ export const App: React.FC = () => {
       });
       markDirty();
     },
-    [activeLayerId, markDirty]
+    [activeLayerId, pushLayerListUndo, markDirty]
   );
 
   const handleApplyCrop = useCallback(() => {
@@ -1963,33 +1842,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    const masksSnap = new Map<string, ImageData>();
-    maskCanvasesRef.current.forEach((c, id) => {
-      masksSnap.set(id, c.getContext('2d')!.getImageData(0, 0, c.width, c.height));
-    });
-    const itemPaintsSnap = new Map<string, ImageData>();
-    maskItemCanvasesRef.current.forEach((c, id) => {
-      itemPaintsSnap.set(id, c.getContext('2d')!.getImageData(0, 0, c.width, c.height));
-    });
-    const paintsSnap = new Map<string, ImageData>();
-    paintCanvasesRef.current.forEach((c, id) => {
-      paintsSnap.set(id, c.getContext('2d')!.getImageData(0, 0, c.width, c.height));
-    });
-    cropUndoStackRef.current.push({
-      ts: Date.now(),
-      baseImage,
-      layers: editorStore.getState().layers.map((l) => ({
-        ...l,
-        transform: { ...l.transform },
-        effects: { ...l.effects },
-        maskStack: cloneMaskStack(l.maskStack),
-      })),
-      masks: masksSnap,
-      maskItemPaints: itemPaintsSnap,
-      paints: paintsSnap,
-    });
-    if (cropUndoStackRef.current.length > 5) cropUndoStackRef.current.shift();
-    setCropUndoDepth(cropUndoStackRef.current.length);
+    docHistory.push(HISTORY_KINDS.crop, 'document');
 
     const croppedBaseCanvas = cropCanvasRegion(baseImage.source, cx, cy, cw, ch);
     const nextBase: ImageAsset = {
@@ -2037,7 +1890,7 @@ export const App: React.FC = () => {
     setCropRect({ ...DEFAULT_CROP_RECT });
     setTool(previousToolRef.current === 'crop' ? 'brush' : previousToolRef.current);
     markDirty();
-  }, [baseImage, cropRect, layerAssets, markDirty]);
+  }, [baseImage, cropRect, layerAssets, docHistory, markDirty]);
 
   const handleCancelCrop = useCallback(() => {
     setCropRect({ ...DEFAULT_CROP_RECT });
@@ -2104,19 +1957,19 @@ export const App: React.FC = () => {
 
   const handleMoveLayer = useCallback(
     (id: string, dir: 'up' | 'down') => {
-      setLayers((prev) => {
-        const idx = prev.findIndex((l) => l.id === id);
-        if (idx === -1) return prev;
-        const targetIdx = dir === 'up' ? idx + 1 : idx - 1;
-        if (targetIdx < 0 || targetIdx >= prev.length) return prev;
-        const next = [...prev];
-        const [item] = next.splice(idx, 1);
-        next.splice(targetIdx, 0, item);
-        return next;
-      });
+      const current = editorStore.getState().layers;
+      const idx = current.findIndex((l) => l.id === id);
+      if (idx === -1) return;
+      const targetIdx = dir === 'up' ? idx + 1 : idx - 1;
+      if (targetIdx < 0 || targetIdx >= current.length) return;
+      pushLayerListUndo();
+      const next = [...current];
+      const [item] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, item);
+      setLayers(next);
       markDirty();
     },
-    [markDirty]
+    [pushLayerListUndo, markDirty]
   );
 
   const handleUpdateLayer = useCallback(
@@ -2367,10 +2220,7 @@ export const App: React.FC = () => {
     maskCanvasesRef.current.clear();
     maskItemCanvasesRef.current.clear();
     paintCanvasesRef.current.clear();
-    undoStackRef.current.clear();
-    cropUndoStackRef.current = [];
-    setUndoDepth(0);
-    setCropUndoDepth(0);
+    historyRef.current?.clear();
     setSampledColor(null);
     setActiveMaskItemId(null);
     setSelectedBezierNodeId(null);
@@ -2649,7 +2499,13 @@ export const App: React.FC = () => {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        handleUndo();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -2738,6 +2594,7 @@ export const App: React.FC = () => {
     activeBezierItem,
     selectedBezierNodeId,
     handleUndo,
+    handleRedo,
     handleMaskInvertPixels,
     handleSaveProject,
     handleSelectTool,
@@ -3012,7 +2869,9 @@ export const App: React.FC = () => {
           onPasteMask={handlePasteMask}
           hasCopiedMask={hasCopiedMask}
           onUndo={handleUndo}
-          canUndo={undoDepth > 0 || cropUndoDepth > 0}
+          canUndo={canUndo}
+          onRedo={handleRedo}
+          canRedo={canRedo}
         />
 
         <CanvasStage
