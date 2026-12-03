@@ -225,32 +225,43 @@ export function createAppHistoryHandlers(deps: AppHistoryDeps): Record<string, S
     },
   };
 
+  /**
+   * Bytes a layerList snapshot alone keeps alive: the canvases it references that are no longer
+   * in the live maps (a deleted layer's canvases, canvases replaced by a crop), compared by
+   * identity. Canvases the document still owns cost nothing extra.
+   */
+  const measureLayerList = (payload: unknown): number => {
+    const p = payload as LayerListPayload;
+    const live = new Set<HTMLCanvasElement>([
+      ...maskCanvases.values(),
+      ...maskItemCanvases.values(),
+      ...paintCanvases.values(),
+    ]);
+    let bytes = SMALL_SNAPSHOT_BYTES;
+    for (const map of [p.masks, p.maskItems, p.paints]) {
+      for (const c of map.values()) {
+        if (!live.has(c)) bytes += canvasBytes(c);
+      }
+    }
+    return bytes;
+  };
+
   const layerList: SnapshotHandler = {
     capture() {
       const s = store.getState();
       const masks = new Map<string, HTMLCanvasElement>();
       const maskItems = new Map<string, HTMLCanvasElement>();
       const paints = new Map<string, HTMLCanvasElement>();
-      let bytes = SMALL_SNAPSHOT_BYTES;
       for (const layer of s.layers) {
         const mc = maskCanvases.get(layer.id);
-        if (mc) {
-          masks.set(layer.id, mc);
-          bytes += canvasBytes(mc);
-        }
+        if (mc) masks.set(layer.id, mc);
         for (const item of layer.maskStack ?? []) {
           if (item.kind !== 'paint') continue;
           const ic = maskItemCanvases.get(item.id);
-          if (ic) {
-            maskItems.set(item.id, ic);
-            bytes += canvasBytes(ic);
-          }
+          if (ic) maskItems.set(item.id, ic);
         }
         const pc = paintCanvases.get(layer.id);
-        if (pc) {
-          paints.set(layer.id, pc);
-          bytes += canvasBytes(pc);
-        }
+        if (pc) paints.set(layer.id, pc);
       }
       const payload: LayerListPayload = {
         layers: [...s.layers],
@@ -259,8 +270,9 @@ export function createAppHistoryHandlers(deps: AppHistoryDeps): Record<string, S
         maskItems,
         paints,
       };
-      return { payload, bytes };
+      return { payload, bytes: measureLayerList(payload) };
     },
+    measure: measureLayerList,
     apply(_target, payload) {
       const p = payload as LayerListPayload;
       const s = store.getState();

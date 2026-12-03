@@ -7,6 +7,13 @@ export interface SnapshotHandler {
   /** Returns null when the target no longer exists; the entry is then skipped. */
   capture(target: string): Snapshot | null;
   apply(target: string, payload: unknown): void;
+  /**
+   * Optional: current byte cost of a stored payload. When present, History re-measures the
+   * entry after every push, undo and redo (before enforcing the budget), so snapshots whose
+   * cost depends on live state (e.g. references to canvases the document still owns) are
+   * charged only for what the history alone keeps alive.
+   */
+  measure?(payload: unknown): number;
 }
 
 export interface HistoryOptions {
@@ -50,11 +57,24 @@ export function createHistory(opts: HistoryOptions): History {
     return snapshot ? { kind, target, snapshot, at: now() } : null;
   };
 
+  /** Re-measures entries whose handler has `measure`, then recomputes the running total. */
+  const remeasure = (): void => {
+    let total = 0;
+    for (const e of [...undoStack, ...redoStack]) {
+      const measure = handlers[e.kind]?.measure;
+      if (measure) e.snapshot.bytes = measure(e.snapshot.payload);
+      total += e.snapshot.bytes;
+    }
+    bytes = total;
+  };
+
   const enforceBudget = (): void => {
+    remeasure();
     while (bytes > budgetBytes) {
-      // Never drop the newest undo entry (the last element).
+      // Never drop the newest undo entry or the newest redo entry (the last elements);
+      // either may exceed the budget alone. Older entries go oldest-first, undo then redo.
       const dropped =
-        undoStack.length > 1 ? undoStack.shift() : redoStack.length > 0 ? redoStack.shift() : undefined;
+        undoStack.length > 1 ? undoStack.shift() : redoStack.length > 1 ? redoStack.shift() : undefined;
       if (!dropped) break;
       bytes -= dropped.snapshot.bytes;
     }
@@ -88,6 +108,7 @@ export function createHistory(opts: HistoryOptions): History {
       break;
     }
     if (result) enforceBudget();
+    else if (discarded) remeasure();
     if (result || discarded) notify(false);
     return result;
   };

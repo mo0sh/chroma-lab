@@ -109,17 +109,57 @@ describe('createHistory', () => {
     expect(state.get('a')).toBe(2);
   });
 
-  it('drops redo entries once only the newest undo entry remains and it is still over budget', () => {
+  it('keeps the newest redo entry even when it alone pushes the total over budget', () => {
     h = make(35);
     h.push('val', 'a');
     state.set('a', 2);
     h.push('val', 'a');
     state.set('a', 3);
     bytesPer = 30; // the redo snapshot captured by undo is large
-    h.undo(); // undo: 10 (kept, newest), redo: 30 -> 40 > 35 -> redo dropped
+    h.undo(); // undo: 10 (newest undo, kept), redo: 30 (newest redo, kept) -> 40 > 35
     expect(h.canUndo()).toBe(true);
-    expect(h.canRedo()).toBe(false);
-    expect(h.totalBytes()).toBe(10);
+    expect(h.canRedo()).toBe(true);
+    expect(h.totalBytes()).toBe(40);
+    expect(h.redo()).toEqual({ kind: 'val', target: 'a' });
+    expect(state.get('a')).toBe(3);
+  });
+
+  it('evicts older redo entries oldest-first once only the newest undo entry remains', () => {
+    h = make(45);
+    for (const v of [1, 2, 3]) {
+      state.set('a', v);
+      h.push('val', 'a');
+    }
+    state.set('a', 4);
+    bytesPer = 20;
+    h.undo(); // undo [10, 10], redo [20] -> 40
+    h.undo(); // undo [10], redo [20 (older), 20 (newest)] -> 50 > 45 -> older redo dropped
+    expect(h.totalBytes()).toBe(30);
+    expect(h.redo()).not.toBeNull(); // newest redo survives
+    expect(h.canRedo()).toBe(false); // the older one was evicted
+  });
+
+  it('re-measures entries whose handler has measure, and totalBytes reflects it', () => {
+    let measured = 5;
+    const measuring: SnapshotHandler = {
+      capture: (target) => (state.has(target) ? { payload: state.get(target), bytes: 999 } : null),
+      apply: (target, payload) => {
+        state.set(target, payload as number);
+      },
+      measure: () => measured,
+    };
+    h = createHistory({ budgetBytes: 1000, handlers: { m: measuring, val: makeHandler() } });
+    h.push('m', 'a');
+    expect(h.totalBytes()).toBe(5); // capture-time 999 replaced by measure
+    h.push('val', 'b');
+    expect(h.totalBytes()).toBe(15); // val keeps its capture-time 10
+    measured = 40;
+    state.set('b', 7);
+    h.undo(); // val entry moves to redo (10); m entry re-measured to 40
+    expect(h.totalBytes()).toBe(50);
+    measured = 2;
+    h.redo();
+    expect(h.totalBytes()).toBe(12);
   });
 
   it('keeps the newest entry even when it alone exceeds the budget', () => {
