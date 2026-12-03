@@ -102,6 +102,7 @@ interface ConfirmDialogState {
   title: string;
   message: string;
   confirmLabel: string;
+  cancelLabel?: string;
   onConfirm: () => void;
 }
 
@@ -2753,6 +2754,7 @@ export const App: React.FC = () => {
       title={confirmDialog?.title ?? ''}
       message={confirmDialog?.message ?? ''}
       confirmLabel={confirmDialog?.confirmLabel}
+      cancelLabel={confirmDialog?.cancelLabel}
       onConfirm={() => confirmDialog?.onConfirm()}
       onCancel={() => setConfirmDialog(null)}
     />
@@ -2813,9 +2815,23 @@ export const App: React.FC = () => {
               const autosave = autosaveRef.current;
               if (autosave?.hasUnsaved()) {
                 await autosave.saveNow();
-                // Stay in the editor if the save failed: the dashboard could open another project
-                // over the unsaved edits. "Save failed" is showing on the Save button.
-                if (autosave.hasUnsaved()) return;
+                if (autosave.hasUnsaved()) {
+                  // The save failed (e.g. storage quota). Let the user choose: the dashboard is where
+                  // they can delete old projects to free space, but opening another project there
+                  // discards these edits. Leaving does not mark the document saved.
+                  setConfirmDialog({
+                    title: 'Save Failed',
+                    message:
+                      'Your project could not be saved (browser storage may be full). If you leave the editor, the changes since your last save will be lost when you open another project. You can stay and try saving again.',
+                    confirmLabel: 'Leave without saving',
+                    cancelLabel: 'Stay',
+                    onConfirm: () => {
+                      setConfirmDialog(null);
+                      setViewMode('dashboard');
+                    },
+                  });
+                  return;
+                }
               }
               setViewMode('dashboard');
             }}
