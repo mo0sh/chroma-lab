@@ -1,0 +1,121 @@
+export interface Snapshot {
+  payload: unknown;
+  bytes: number;
+}
+
+export interface SnapshotHandler {
+  /** Returns null when the target no longer exists; the entry is then skipped. */
+  capture(target: string): Snapshot | null;
+  apply(target: string, payload: unknown): void;
+}
+
+export interface HistoryOptions {
+  budgetBytes: number;
+  handlers: Record<string, SnapshotHandler>;
+  onChange?: (info: { canUndo: boolean; canRedo: boolean; pushed: boolean }) => void;
+  now?: () => number;
+}
+
+export interface History {
+  push(kind: string, target: string): void;
+  pushCoalesced(kind: string, target: string, windowMs: number): void;
+  undo(): { kind: string; target: string } | null;
+  redo(): { kind: string; target: string } | null;
+  canUndo(): boolean;
+  canRedo(): boolean;
+  totalBytes(): number;
+  clear(): void;
+}
+
+interface Entry {
+  kind: string;
+  target: string;
+  snapshot: Snapshot;
+  at: number;
+}
+
+export function createHistory(opts: HistoryOptions): History {
+  const { budgetBytes, handlers, onChange } = opts;
+  const now = opts.now ?? (() => Date.now());
+  let undoStack: Entry[] = [];
+  let redoStack: Entry[] = [];
+  let bytes = 0;
+
+  const notify = (pushed: boolean): void => {
+    onChange?.({ canUndo: undoStack.length > 0, canRedo: redoStack.length > 0, pushed });
+  };
+
+  const capture = (kind: string, target: string): Entry | null => {
+    const snapshot = handlers[kind]?.capture(target) ?? null;
+    return snapshot ? { kind, target, snapshot, at: now() } : null;
+  };
+
+  const enforceBudget = (): void => {
+    while (bytes > budgetBytes) {
+      // Never drop the newest undo entry (the last element).
+      const dropped =
+        undoStack.length > 1 ? undoStack.shift() : redoStack.length > 0 ? redoStack.shift() : undefined;
+      if (!dropped) break;
+      bytes -= dropped.snapshot.bytes;
+    }
+  };
+
+  const pushEntry = (entry: Entry): void => {
+    undoStack.push(entry);
+    bytes += entry.snapshot.bytes;
+    for (const r of redoStack) bytes -= r.snapshot.bytes;
+    redoStack = [];
+    enforceBudget();
+    notify(true);
+  };
+
+  // Shared by undo and redo: pop from `from`, capture the current state into `to`, apply.
+  const swap = (from: Entry[], to: Entry[]): { kind: string; target: string } | null => {
+    let discarded = false;
+    let result: { kind: string; target: string } | null = null;
+    while (from.length > 0) {
+      const entry = from.pop()!;
+      bytes -= entry.snapshot.bytes;
+      const current = capture(entry.kind, entry.target);
+      if (!current) {
+        discarded = true;
+        continue;
+      }
+      to.push(current);
+      bytes += current.snapshot.bytes;
+      handlers[entry.kind].apply(entry.target, entry.snapshot.payload);
+      result = { kind: entry.kind, target: entry.target };
+      break;
+    }
+    if (result) enforceBudget();
+    if (result || discarded) notify(false);
+    return result;
+  };
+
+  const push = (kind: string, target: string): void => {
+    const entry = capture(kind, target);
+    if (entry) pushEntry(entry);
+  };
+
+  return {
+    push,
+    pushCoalesced(kind, target, windowMs) {
+      const newest = undoStack[undoStack.length - 1];
+      if (newest && newest.kind === kind && newest.target === target && now() - newest.at < windowMs) {
+        return;
+      }
+      push(kind, target);
+    },
+    undo: () => swap(undoStack, redoStack),
+    redo: () => swap(redoStack, undoStack),
+    canUndo: () => undoStack.length > 0,
+    canRedo: () => redoStack.length > 0,
+    totalBytes: () => bytes,
+    clear() {
+      undoStack = [];
+      redoStack = [];
+      bytes = 0;
+      notify(false);
+    },
+  };
+}
