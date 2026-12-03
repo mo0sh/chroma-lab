@@ -38,6 +38,7 @@ import { ChromaWebGLEngine, type PresentOptions } from './engine/webglEngine';
 import { createRenderScheduler, type RenderScheduler } from './editor/render/scheduler';
 import { editorStore, useEditor, starterSamples, INITIAL_MASK_ITEM_ID } from './editor/appStore';
 import { DOCUMENT_KEYS, VIEW_KEYS } from './editor/store';
+import { releaseAssetUrl, texturesForLayer } from './editor/assets';
 import {
   clearPaintCanvas,
   copyMaskCanvas,
@@ -553,11 +554,15 @@ export const App: React.FC = () => {
     [baseImage.width, baseImage.height]
   );
 
+  const prevBaseIdRef = useRef<string | null>(null);
   // Sync base image to WebGL when switching/loading a project
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || viewMode !== 'editor') return;
     engine.resize(baseImage.width, baseImage.height);
+    const prevBaseId = prevBaseIdRef.current;
+    if (prevBaseId && prevBaseId !== baseImage.id) engine.deleteImage(prevBaseId);
+    prevBaseIdRef.current = baseImage.id;
     engine.uploadImage(baseImage.id, baseImage.source);
     for (const layer of layers) {
       const mc = ensureMaskCanvas(layer.id, baseImage.width, baseImage.height);
@@ -1928,8 +1933,12 @@ export const App: React.FC = () => {
       maskCanvasesRef.current.delete(id);
       paintCanvasesRef.current.delete(id);
       undoStackRef.current.delete(id);
-      engineRef.current?.deleteMask(id);
-      engineRef.current?.deleteImage(id);
+      if (target) {
+        // Free GPU textures only; keep the asset + its URL so undo can restore the layer.
+        const tex = texturesForLayer(target, editorStore.getState().layers);
+        engineRef.current?.deleteMask(tex.maskId);
+        for (const imageId of tex.imageIds) engineRef.current?.deleteImage(imageId);
+      }
       setLayers((prev) => {
         const next = prev.filter((l) => l.id !== id);
         if (activeLayerId === id) {
@@ -2345,6 +2354,15 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [dirtyTick, viewMode, saveCurrentProject]);
 
+  /** Revoke blob thumbnail URLs of the current project's assets, except any object reused by the incoming project. */
+  const releaseCurrentAssetUrls = (nextBase: ImageAsset, nextAssets: Record<string, ImageAsset>) => {
+    const st = editorStore.getState();
+    const keep = new Set<ImageAsset>([nextBase, ...Object.values(nextAssets)]);
+    for (const a of [st.baseImage, ...Object.values(st.layerAssets)]) {
+      if (!keep.has(a)) releaseAssetUrl(a);
+    }
+  };
+
   const resetProjectCanvases = () => {
     maskCanvasesRef.current.clear();
     maskItemCanvasesRef.current.clear();
@@ -2366,6 +2384,7 @@ export const App: React.FC = () => {
     const mc = createMaskCanvas(asset.width, asset.height, false);
     maskCanvasesRef.current.set(firstLayerId, mc);
 
+    releaseCurrentAssetUrls(asset, {});
     hasUserEditedRef.current = true;
     setProjectId(newProjId);
     setProjectName(asset.name);
@@ -2489,6 +2508,7 @@ export const App: React.FC = () => {
       });
     }
 
+    releaseCurrentAssetUrls(loadedBase, loadedAssets);
     hasUserEditedRef.current = false;
     try {
       localStorage.setItem(LAST_PROJECT_KEY, record.id);
