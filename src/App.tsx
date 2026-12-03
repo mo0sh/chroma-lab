@@ -13,7 +13,6 @@ import {
   Crop,
 } from 'lucide-react';
 import {
-  BaseToneParams,
   BezierNode,
   BlendMode,
   CropRect,
@@ -35,8 +34,10 @@ import {
   ShapeKind,
 } from './types';
 import { PRESETS, mergePresetEffects } from './presets';
-import { createSampleImages } from './sampleImages';
-import { ChromaWebGLEngine } from './engine/webglEngine';
+import { ChromaWebGLEngine, type PresentOptions } from './engine/webglEngine';
+import { createRenderScheduler, type RenderScheduler } from './editor/render/scheduler';
+import { editorStore, useEditor, starterSamples, INITIAL_MASK_ITEM_ID } from './editor/appStore';
+import { DOCUMENT_KEYS, VIEW_KEYS } from './editor/store';
 import {
   clearPaintCanvas,
   copyMaskCanvas,
@@ -81,7 +82,6 @@ import { ConfirmModal } from './components/ConfirmModal';
 const CUSTOM_PRESETS_KEY = 'chromalab.customPresets.v1';
 const LAST_PROJECT_KEY = 'chromalab.lastProjectId.v1';
 const RECENT_COLORS_KEY = 'chromalab.recentColors.v1';
-const INITIAL_MASK_ITEM_ID = 'mask-init-1';
 const DEFAULT_CROP_RECT: CropRect = { x: 0.08, y: 0.08, w: 0.84, h: 0.84 };
 
 type UndoEntry =
@@ -121,6 +121,22 @@ interface ConfirmDialogState {
   message: string;
   confirmLabel: string;
   onConfirm: () => void;
+}
+
+/** Display-pass options for the current view state, read fresh from the store. */
+function presentOptionsFromStore(time: number, forExport: boolean): PresentOptions {
+  const s = editorStore.getState();
+  return {
+    baseImageId: s.baseImage.id,
+    activeLayer: s.activeLayerId ? s.layers.find((l) => l.id === s.activeLayerId) : undefined,
+    showMaskOverlay: s.showMaskOverlay,
+    showMaskOutline: s.showMaskOutline,
+    compareEnabled: s.compareEnabled,
+    splitX: s.splitX,
+    zoom: s.zoom,
+    time,
+    forExport,
+  };
 }
 
 function makeLayerId(): string {
@@ -216,56 +232,46 @@ async function loadFileAsImageAsset(
 }
 
 export const App: React.FC = () => {
-  const starterSamples = useMemo(() => createSampleImages(), []);
+  // Document & view state live in the editor store (src/editor/appStore.ts)
+  const viewMode = useEditor((s) => s.viewMode);
+  const setViewMode = useEditor((s) => s.setViewMode);
+  const projectId = useEditor((s) => s.projectId);
+  const setProjectId = useEditor((s) => s.setProjectId);
+  const projectName = useEditor((s) => s.projectName);
+  const setProjectName = useEditor((s) => s.setProjectName);
+  const baseImage = useEditor((s) => s.baseImage);
+  const setBaseImage = useEditor((s) => s.setBaseImage);
+  const layerAssets = useEditor((s) => s.layerAssets);
+  const setLayerAssets = useEditor((s) => s.setLayerAssets);
+  const baseTone = useEditor((s) => s.baseTone);
+  const setBaseTone = useEditor((s) => s.setBaseTone);
+  const layers = useEditor((s) => s.layers);
+  const setLayers = useEditor((s) => s.setLayers);
+  // null means Base Photo is selected for Base Tone & Vibrance adjustments
+  const activeLayerId = useEditor((s) => s.activeLayerId);
+  const setActiveLayerId = useEditor((s) => s.setActiveLayerId);
+  const showMaskOverlay = useEditor((s) => s.showMaskOverlay);
+  const setShowMaskOverlay = useEditor((s) => s.setShowMaskOverlay);
+  const showMaskOutline = useEditor((s) => s.showMaskOutline); // Soft dotted mask outline ON by default
+  const setShowMaskOutline = useEditor((s) => s.setShowMaskOutline);
+  const compareEnabled = useEditor((s) => s.compareEnabled);
+  const setCompareEnabled = useEditor((s) => s.setCompareEnabled);
+  const splitX = useEditor((s) => s.splitX);
+  const setSplitX = useEditor((s) => s.setSplitX);
+  const zoom = useEditor((s) => s.zoom);
+  const setZoom = useEditor((s) => s.setZoom);
+  const pan = useEditor((s) => s.pan);
+  const setPan = useEditor((s) => s.setPan);
 
-  // View & Project State
-  const [viewMode, setViewMode] = useState<'editor' | 'dashboard'>('editor');
   const [savedProjects, setSavedProjects] = useState<SavedProjectRecord[]>([]);
-  const [projectId, setProjectId] = useState<string>(() => `proj-${Date.now()}`);
-  const [projectName, setProjectName] = useState<string>(starterSamples[0].name);
   const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saving' | 'saved' | 'autosaved'>('idle');
   const [dirtyTick, setDirtyTick] = useState(0);
   const [projectLoadNonce, setProjectLoadNonce] = useState(0);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
 
-  // Current Project's Base Image & Secondary Assets (PNG / SVG)
-  const [baseImage, setBaseImage] = useState<ImageAsset>(starterSamples[0]);
-  const [layerAssets, setLayerAssets] = useState<Record<string, ImageAsset>>({});
-  const [baseTone, setBaseTone] = useState<BaseToneParams>({ ...DEFAULT_BASE_TONE });
-
   const [customPresets, setCustomPresets] = useState<Preset[]>(() => loadStoredCustomPresets());
   const allPresets = useMemo(() => [...PRESETS, ...customPresets], [customPresets]);
 
-  const [layers, setLayers] = useState<EffectLayer[]>(() => [
-    {
-      id: 'layer-1',
-      name: 'Aerochrome Negative',
-      kind: 'effect',
-      visible: true,
-      opacity: 1,
-      blendMode: 'normal',
-      maskEnabled: true,
-      invertMask: false,
-      maskFeather: 4,
-      sourceImageId: null,
-      maskStack: [
-        {
-          id: INITIAL_MASK_ITEM_ID,
-          name: 'Spotlight Paint',
-          kind: 'paint',
-          op: 'add',
-          enabled: true,
-          invert: false,
-          feather: 0,
-          opacity: 1,
-        },
-      ],
-      transform: { ...DEFAULT_TRANSFORM },
-      effects: mergePresetEffects(PRESETS[0].effects),
-    },
-  ]);
-  // null means Base Photo is selected for Base Tone & Vibrance adjustments
-  const [activeLayerId, setActiveLayerId] = useState<string | null>('layer-1');
   const [activeMaskItemId, setActiveMaskItemId] = useState<string | null>(INITIAL_MASK_ITEM_ID);
   const [selectedBezierNodeId, setSelectedBezierNodeId] = useState<string | null>(null);
 
@@ -305,12 +311,6 @@ export const App: React.FC = () => {
     hex: string;
   } | null>(null);
 
-  const [showMaskOverlay, setShowMaskOverlay] = useState(false);
-  const [showMaskOutline, setShowMaskOutline] = useState(true); // Soft dotted mask outline ON by default!
-  const [compareEnabled, setCompareEnabled] = useState(false);
-  const [splitX, setSplitX] = useState(0.5);
-  const [zoom, setZoom] = useState(0.62);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [undoDepth, setUndoDepth] = useState(0);
   const [hasCopiedMask, setHasCopiedMask] = useState(false);
@@ -323,6 +323,7 @@ export const App: React.FC = () => {
   // Refs for WebGL engine, mask canvases, paint canvases, clipboard, and unified undo
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<ChromaWebGLEngine | null>(null);
+  const schedulerRef = useRef<RenderScheduler | null>(null);
   const maskCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const maskItemCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const paintCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
@@ -333,10 +334,6 @@ export const App: React.FC = () => {
   const cropUndoStackRef = useRef<CropUndoEntry[]>([]);
   const lastEffectUndoTsRef = useRef<number>(0);
   const lastMaskUndoTsRef = useRef<number>(0);
-  const layersRef = useRef<EffectLayer[]>(layers);
-  layersRef.current = layers;
-  const baseImageRef = useRef<ImageAsset>(baseImage);
-  baseImageRef.current = baseImage;
   const hasUserEditedRef = useRef(false);
   const saveFeedbackTimerRef = useRef<number | null>(null);
   const copiedMaskRef = useRef<HTMLCanvasElement | null>(null);
@@ -460,36 +457,25 @@ export const App: React.FC = () => {
     return existing;
   }, []);
 
-  const renderFrame = useCallback(
-    (forExport = false, animTime = 0) => {
-      const engine = engineRef.current;
-      if (!engine || !baseImage) return;
-      engine.render({
-        baseImageId: baseImage.id,
-        baseTone,
-        layers,
-        activeLayerId,
-        showMaskOverlay,
-        showMaskOutline,
-        compareEnabled,
-        splitX,
-        zoom,
-        time: animTime,
-        forExport,
-      });
-    },
-    [
-      baseImage,
-      baseTone,
-      layers,
-      activeLayerId,
-      showMaskOverlay,
-      showMaskOutline,
-      compareEnabled,
-      splitX,
-      zoom,
-    ]
-  );
+  /** Marks the composite stale; the scheduler re-composites and presents on the next frame. */
+  const requestComposite = useCallback(() => {
+    schedulerRef.current?.invalidateComposite();
+  }, []);
+
+  /**
+   * Synchronously composites (if stale) and presents a clean frame (no compare/overlay/ants)
+   * so the canvas can be read in the same task. Returns false if nothing could be drawn.
+   * Callers must invalidatePresent() after reading the canvas.
+   */
+  const renderForCapture = useCallback((): boolean => {
+    const engine = engineRef.current;
+    const scheduler = schedulerRef.current;
+    if (!engine || !scheduler) return false;
+    scheduler.flushSync();
+    if (!engine.hasComposite()) return false;
+    engine.present(presentOptionsFromStore(0, true));
+    return true;
+  }, []);
 
   // Initialize / re-initialize WebGL2 engine whenever editor view mounts
   useEffect(() => {
@@ -530,19 +516,27 @@ export const App: React.FC = () => {
       }
     }
 
-    engine.render({
-      baseImageId: baseImage.id,
-      baseTone,
-      layers,
-      activeLayerId,
-      showMaskOverlay,
-      showMaskOutline,
-      compareEnabled,
-      splitX,
-      forExport: false,
+    const scheduler = createRenderScheduler({
+      composite: () => {
+        const s = editorStore.getState();
+        engine.composite({ baseImageId: s.baseImage.id, baseTone: s.baseTone, layers: s.layers });
+      },
+      present: (t) => engine.present(presentOptionsFromStore(t, false)),
+    });
+    schedulerRef.current = scheduler;
+
+    // Document changes need a re-composite; view-only changes just re-present.
+    const unsubscribe = editorStore.subscribe((s, prev) => {
+      if (DOCUMENT_KEYS.some((k) => s[k] !== prev[k])) scheduler.invalidateComposite();
+      else if (VIEW_KEYS.some((k) => s[k] !== prev[k])) scheduler.invalidatePresent();
     });
 
+    scheduler.invalidateComposite();
+
     return () => {
+      unsubscribe();
+      scheduler.dispose();
+      schedulerRef.current = null;
       engine.dispose();
       engineRef.current = null;
     };
@@ -581,6 +575,7 @@ export const App: React.FC = () => {
         engine.uploadImage(layer.id, pc);
       }
     }
+    requestComposite();
     fitToViewport(baseImage.width, baseImage.height);
   }, [baseImage.id, baseImage.width, baseImage.height, viewMode, projectLoadNonce]);
 
@@ -591,27 +586,17 @@ export const App: React.FC = () => {
     Object.values(layerAssets).forEach((asset) => {
       engine.uploadImage(asset.id, asset.source);
     });
-    renderFrame(false);
+    requestComposite();
   }, [layerAssets, viewMode]);
 
+  // Subtle marching-ants animation only when an active non-empty mask outline is visible.
+  // Declared after the engine init effect so a re-created scheduler (viewMode) gets the flag.
   useEffect(() => {
     if (viewMode !== 'editor') return;
-    renderFrame(false, 0);
-
-    // Subtle marching-ants animation only when an active non-empty mask outline is visible
     const shouldAnimate =
       showMaskOutline && Boolean(activeLayer?.maskEnabled) && (!activeMaskEmpty || Boolean(activeLayer?.invertMask));
-    if (!shouldAnimate) return;
-
-    let rafId = 0;
-    const start = performance.now();
-    const tick = (now: number) => {
-      renderFrame(false, (now - start) / 1000);
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [renderFrame, viewMode, showMaskOutline, activeLayer?.maskEnabled, activeLayer?.invertMask, activeMaskEmpty]);
+    schedulerRef.current?.setAnimating(shouldAnimate);
+  }, [viewMode, showMaskOutline, activeLayer?.maskEnabled, activeLayer?.invertMask, activeMaskEmpty]);
 
   const computeUndoDepth = useCallback((layerId: string | null) => {
     if (!layerId) return 0;
@@ -642,7 +627,7 @@ export const App: React.FC = () => {
   const pushMaskUndo = useCallback(
     (layerId: string) => {
       const mc = maskCanvasesRef.current.get(layerId);
-      const target = layersRef.current.find((l) => l.id === layerId);
+      const target = editorStore.getState().layers.find((l) => l.id === layerId);
       if (target) {
         const itemPaints: Record<string, ImageData> = {};
         for (const item of target.maskStack ?? []) {
@@ -692,7 +677,7 @@ export const App: React.FC = () => {
 
   const pushTransformUndo = useCallback(
     (layerId: string) => {
-      const target = layersRef.current.find((l) => l.id === layerId);
+      const target = editorStore.getState().layers.find((l) => l.id === layerId);
       if (!target) return;
       pushUndoEntry(layerId, { kind: 'transform', ts: Date.now(), data: { ...target.transform } });
     },
@@ -705,7 +690,7 @@ export const App: React.FC = () => {
       if (!force && now - lastEffectUndoTsRef.current < 700) {
         return;
       }
-      const target = layersRef.current.find((l) => l.id === layerId);
+      const target = editorStore.getState().layers.find((l) => l.id === layerId);
       if (!target) return;
       lastEffectUndoTsRef.current = now;
       pushUndoEntry(layerId, {
@@ -721,7 +706,7 @@ export const App: React.FC = () => {
 
   const rebakeLayerMask = useCallback(
     (layerId: string, stack: MaskComponent[], upload = true) => {
-      const bi = baseImageRef.current;
+      const bi = editorStore.getState().baseImage;
       const mc = ensureMaskCanvas(layerId, bi.width, bi.height);
       if (stack.length > 0) {
         for (const item of stack) {
@@ -738,10 +723,10 @@ export const App: React.FC = () => {
         if (layerId === activeLayerId) {
           setActiveMaskEmpty(isMaskCanvasEmpty(mc));
         }
-        renderFrame(false);
+        requestComposite();
       }
     },
-    [ensureMaskCanvas, ensureMaskItemCanvas, activeLayerId, renderFrame]
+    [ensureMaskCanvas, ensureMaskItemCanvas, activeLayerId, requestComposite]
   );
 
   const handleUndo = useCallback(() => {
@@ -796,10 +781,10 @@ export const App: React.FC = () => {
         mc.getContext('2d')!.putImageData(entry.data, 0, 0);
         engineRef.current?.uploadMask(activeLayerId, mc);
         setActiveMaskEmpty(isMaskCanvasEmpty(mc));
-        renderFrame(false);
+        requestComposite();
       }
     } else if (entry.kind === 'maskStack') {
-      const bi = baseImageRef.current;
+      const bi = editorStore.getState().baseImage;
       for (const [itemId, imgData] of Object.entries(entry.itemPaints)) {
         const ipc = ensureMaskItemCanvas(itemId, bi.width, bi.height);
         ipc.getContext('2d')!.putImageData(imgData, 0, 0);
@@ -823,7 +808,7 @@ export const App: React.FC = () => {
       if (pc) {
         pc.getContext('2d')!.putImageData(entry.data, 0, 0);
         engineRef.current?.uploadImage(activeLayerId, pc);
-        renderFrame(false);
+        requestComposite();
       }
     } else if (entry.kind === 'transform') {
       setLayers((prev) =>
@@ -846,7 +831,7 @@ export const App: React.FC = () => {
       );
     }
     markDirty();
-  }, [activeLayerId, ensureMaskItemCanvas, rebakeLayerMask, renderFrame, markDirty]);
+  }, [activeLayerId, ensureMaskItemCanvas, rebakeLayerMask, requestComposite, markDirty]);
 
   const syncMaskToGpu = useCallback(
     (layerId: string) => {
@@ -857,9 +842,9 @@ export const App: React.FC = () => {
         setActiveMaskEmpty(isMaskCanvasEmpty(mc));
       }
       markDirty();
-      renderFrame(false);
+      requestComposite();
     },
-    [renderFrame, activeLayerId, markDirty]
+    [requestComposite, activeLayerId, markDirty]
   );
 
   // Helper to get or auto-select a valid layer for mask tools if Base Photo was selected
@@ -982,7 +967,7 @@ export const App: React.FC = () => {
       const id = activeLayerId ?? layers[layers.length - 1]?.id;
       const stroke = activeStrokePaintRef.current;
       if (!id || !stroke) return;
-      const target = layersRef.current.find((l) => l.id === id);
+      const target = editorStore.getState().layers.find((l) => l.id === id);
       const ipc = maskItemCanvasesRef.current.get(stroke.compId);
       if (!target || !ipc) return;
       paintBrushSegment(
@@ -1040,7 +1025,7 @@ export const App: React.FC = () => {
       paintColorPenDab(pc, pt.x, pt.y, penSize, penColor, penOpacity, penHardness, penErase);
       engineRef.current?.uploadImage(targetId, pc);
       markDirty();
-      renderFrame(false);
+      requestComposite();
     },
     [
       activeLayer,
@@ -1055,7 +1040,7 @@ export const App: React.FC = () => {
       penHardness,
       penErase,
       markDirty,
-      renderFrame,
+      requestComposite,
     ]
   );
 
@@ -1079,9 +1064,9 @@ export const App: React.FC = () => {
       );
       engineRef.current?.uploadImage(targetId, pc);
       markDirty();
-      renderFrame(false);
+      requestComposite();
     },
-    [penSize, penColor, penOpacity, penHardness, penErase, markDirty, renderFrame]
+    [penSize, penColor, penOpacity, penHardness, penErase, markDirty, requestComposite]
   );
 
   const handleClearPaintLayer = useCallback(() => {
@@ -1092,8 +1077,8 @@ export const App: React.FC = () => {
     clearPaintCanvas(pc);
     engineRef.current?.uploadImage(activeLayer.id, pc);
     markDirty();
-    renderFrame(false);
-  }, [activeLayer, pushPaintUndo, markDirty, renderFrame]);
+    requestComposite();
+  }, [activeLayer, pushPaintUndo, markDirty, requestComposite]);
 
   // Shape / Lasso completion (stacks editable shape or paint component into maskStack)
   const handleShapeComplete = useCallback(
@@ -1936,7 +1921,7 @@ export const App: React.FC = () => {
 
   const handleDeleteLayer = useCallback(
     (id: string) => {
-      const target = layersRef.current.find((l) => l.id === id);
+      const target = editorStore.getState().layers.find((l) => l.id === id);
       for (const item of target?.maskStack ?? []) {
         if (item.kind === 'paint') maskItemCanvasesRef.current.delete(item.id);
       }
@@ -1984,7 +1969,7 @@ export const App: React.FC = () => {
     cropUndoStackRef.current.push({
       ts: Date.now(),
       baseImage,
-      layers: layersRef.current.map((l) => ({
+      layers: editorStore.getState().layers.map((l) => ({
         ...l,
         transform: { ...l.transform },
         effects: { ...l.effects },
@@ -2018,7 +2003,7 @@ export const App: React.FC = () => {
     });
 
     const normCrop: CropRect = { x: cx / oldW, y: cy / oldH, w: cw / oldW, h: ch / oldH };
-    const updatedLayers = layersRef.current.map((l) => {
+    const updatedLayers = editorStore.getState().layers.map((l) => {
       const remappedStack = remapMaskStackForCrop(l.maskStack, normCrop);
       let nextTransform = l.transform;
       if (l.kind === 'image' && l.sourceImageId && layerAssets[l.sourceImageId]) {
@@ -2161,7 +2146,10 @@ export const App: React.FC = () => {
     (pt: { x: number; y: number }): string | null => {
       const engine = engineRef.current;
       if (engine) {
-        return engine.sampleRenderedColor(pt.x, pt.y).hex;
+        // Sample the composited result (not the screen), so compare split and mask
+        // tint/ants never leak into the picked color. Flush any pending composite first.
+        schedulerRef.current?.flushSync();
+        if (engine.hasComposite()) return engine.sampleCompositeColor(pt.x, pt.y).hex;
       }
       return samplePixelColor(baseImage.source, baseImage.width, baseImage.height, pt.x, pt.y).hex;
     },
@@ -2263,8 +2251,8 @@ export const App: React.FC = () => {
       try {
         const canvas = canvasRef.current;
         let thumbUrl = baseImage.thumbnailUrl;
-        if (canvas) {
-          renderFrame(true);
+        // Capture must stay synchronous (before any await): the drawing buffer is not preserved.
+        if (canvas && renderForCapture()) {
           const t = document.createElement('canvas');
           const tw = 440;
           const th = Math.max(120, Math.round((canvas.height / canvas.width) * tw));
@@ -2272,7 +2260,7 @@ export const App: React.FC = () => {
           t.height = th;
           t.getContext('2d')!.drawImage(canvas, 0, 0, tw, th);
           thumbUrl = t.toDataURL('image/jpeg', 0.8);
-          renderFrame(false);
+          schedulerRef.current?.invalidatePresent();
         }
 
         const masks: Record<string, string> = {};
@@ -2343,7 +2331,7 @@ export const App: React.FC = () => {
         setSaveFeedback('idle');
       }
     },
-    [projectId, projectName, baseImage, baseTone, layers, layerAssets, renderFrame]
+    [projectId, projectName, baseImage, baseTone, layers, layerAssets, renderForCapture]
   );
 
   const handleSaveProject = useCallback(() => saveCurrentProject(false), [saveCurrentProject]);
@@ -2598,15 +2586,14 @@ export const App: React.FC = () => {
   // Full-resolution PNG export
   const handleExportPng = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    renderFrame(true);
+    if (!canvas || !renderForCapture()) return;
     const dataUrl = canvas.toDataURL('image/png');
-    renderFrame(false);
+    schedulerRef.current?.invalidatePresent();
     const a = document.createElement('a');
     a.href = dataUrl;
     a.download = `${projectName.replace(/[^a-z0-9_-]/gi, '_') || 'chromalab'}.png`;
     a.click();
-  }, [renderFrame, projectName]);
+  }, [renderForCapture, projectName]);
 
   // Clean up save feedback timer & warn on unload only if recent edits haven't autosaved yet
   useEffect(() => {

@@ -4,8 +4,8 @@ import { PRESETS, mergePresetEffects } from '../presets';
 import { DEFAULT_BASE_TONE, DEFAULT_TRANSFORM, type ImageAsset } from '../types';
 import { createEditorStore, type EditorState } from './store';
 
-// Duplicated from App.tsx (module-private there); Task 5 removes App.tsx's copy.
-const INITIAL_MASK_ITEM_ID = 'mask-init-1';
+// Shared with App.tsx (initial active mask item and demo spotlight paint).
+export const INITIAL_MASK_ITEM_ID = 'mask-init-1';
 
 export const starterSamples: ImageAsset[] = createSampleImages();
 
