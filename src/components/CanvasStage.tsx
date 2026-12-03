@@ -102,6 +102,8 @@ interface CanvasStageProps {
   activeTransform: LayerTransform | null;
   activeLayerSourceSize: { width: number; height: number } | null;
   onTransformStart?: () => void;
+  /** Pointer-up (or cancel) after a gizmo drag that began with onTransformStart. */
+  onTransformEnd?: () => void;
   onUpdateTransform: (patch: Partial<LayerTransform>) => void;
 
   onStrokeStart: (pt: Point) => void;
@@ -228,6 +230,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   activeTransform,
   activeLayerSourceSize,
   onTransformStart,
+  onTransformEnd,
   onUpdateTransform,
   onStrokeStart,
   onStrokeMove,
@@ -812,6 +815,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
     if (!isDragging) return;
     setIsDragging(false);
+
+    // Any gizmo drag (move or handle) ends here, whatever the effective tool is by now.
+    if (gizmoDragRef.current) {
+      gizmoDragRef.current = null;
+      onTransformEnd?.();
+    }
 
     if (effectiveTool === 'crop') {
       cropDragRef.current = null;

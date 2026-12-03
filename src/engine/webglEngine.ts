@@ -749,6 +749,11 @@ export class ChromaWebGLEngine {
   private fallbackWhiteTex: WebGLTexture;
 
   private uniformCache = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
+  /**
+   * Called after every uploadImage / uploadMask, so the owner can track which canvases changed
+   * (the save pipeline bumps its encode-cache keys here).
+   */
+  public onUpload: ((kind: 'image' | 'mask', id: string) => void) | null = null;
   /** Which of `fbos` holds the latest composite. */
   private resultIdx: 0 | 1 = 0;
   private composited = false;
@@ -864,6 +869,7 @@ export class ChromaWebGLEngine {
     }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    this.onUpload?.('image', id);
   }
 
   public deleteImage(id: string): void {
@@ -890,6 +896,7 @@ export class ChromaWebGLEngine {
     }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskCanvas);
+    this.onUpload?.('mask', layerId);
   }
 
   public deleteMask(layerId: string): void {

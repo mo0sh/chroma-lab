@@ -11,6 +11,7 @@ import {
   Check,
   Scan,
   Crop,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   BezierNode,
@@ -29,6 +30,7 @@ import {
   MaskComponent,
   MaskTool,
   Preset,
+  ProjectMeta,
   SavedProjectRecord,
   ShapeKind,
 } from './types';
@@ -40,6 +42,8 @@ import { DOCUMENT_KEYS, VIEW_KEYS } from './editor/store';
 import { releaseAssetUrl, texturesForLayer } from './editor/assets';
 import { createHistory, type History } from './editor/history/history';
 import { cloneMaskStack, createAppHistoryHandlers, HISTORY_KINDS } from './editor/history/appHandlers';
+import { createAutosave, type Autosave, type AutosaveStatus } from './editor/persistence/autosave';
+import { createEncodeCache, type EncodeCache } from './editor/persistence/encodeCache';
 import {
   clearPaintCanvas,
   copyMaskCanvas,
@@ -68,11 +72,16 @@ import {
   toggleBezierNodeSmooth,
 } from './engine/maskStack';
 import {
+  canvasToPngBlob,
   deleteProjectRecord,
-  listProjects,
+  getProject,
+  listProjectMeta,
   loadDataUrlAsImage,
+  loadImageRef,
+  makeThumbnailDataUrl,
   saveProjectRecord,
-  sourceToDataUrl,
+  sourceToPngBlob,
+  toPortableRecord,
 } from './storage/projectStore';
 import { isolateObjectInPreselection } from './engine/aiRefine';
 import { CanvasStage } from './components/CanvasStage';
@@ -236,9 +245,11 @@ export const App: React.FC = () => {
   const pan = useEditor((s) => s.pan);
   const setPan = useEditor((s) => s.setPan);
 
-  const [savedProjects, setSavedProjects] = useState<SavedProjectRecord[]>([]);
-  const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saving' | 'saved' | 'autosaved'>('idle');
-  const [dirtyTick, setDirtyTick] = useState(0);
+  const [savedProjects, setSavedProjects] = useState<ProjectMeta[]>([]);
+  // 'error' is sticky (until the next save starts) so a failed save stays visible.
+  const [saveFeedback, setSaveFeedback] = useState<'idle' | 'saving' | 'saved' | 'autosaved' | 'error'>(
+    'idle'
+  );
   const [projectLoadNonce, setProjectLoadNonce] = useState(0);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
 
@@ -304,14 +315,51 @@ export const App: React.FC = () => {
   const activePenLayerIdRef = useRef<string | null>(null);
   const previousToolRef = useRef<MaskTool>('brush');
   const historyRef = useRef<History | null>(null);
-  const hasUserEditedRef = useRef(false);
   const saveFeedbackTimerRef = useRef<number | null>(null);
   const copiedMaskRef = useRef<HTMLCanvasElement | null>(null);
   const imageLayerUploadInputRef = useRef<HTMLInputElement>(null);
 
+  // Save pipeline: one encode cache and one autosave controller per document (both replaced in
+  // resetProjectCanvases on project switch). Autosave waits while a gesture or a load is running.
+  const gestureActiveRef = useRef(false);
+  const loadingProjectsRef = useRef(0); // opens in progress (a counter: StrictMode can overlap two)
+  const manualSaveRef = useRef(false);
+  const encodeCacheRef = useRef<EncodeCache>(createEncodeCache());
+  const saveImplRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  const onSaveStatusRef = useRef<(s: AutosaveStatus) => void>(() => {});
+  const autosaveRef = useRef<Autosave | null>(null);
+  const makeAutosave = (): Autosave =>
+    createAutosave({
+      delayMs: 1500,
+      isBusy: () => gestureActiveRef.current || loadingProjectsRef.current > 0,
+      save: () => saveImplRef.current(),
+      onStatus: (st) => onSaveStatusRef.current(st),
+    });
+  if (!autosaveRef.current) autosaveRef.current = makeAutosave();
+
+  /** Records a document edit: (re)starts the autosave delay and marks the document unsaved. */
   const markDirty = useCallback(() => {
-    hasUserEditedRef.current = true;
-    setDirtyTick((t) => t + 1);
+    autosaveRef.current?.notifyEdit();
+  }, []);
+
+  /** Gesture start/end (stroke, pen, canvas transform drag): autosave waits until the end. */
+  const beginGesture = useCallback(() => {
+    gestureActiveRef.current = true;
+  }, []);
+  const endGesture = useCallback(() => {
+    if (!gestureActiveRef.current) return;
+    gestureActiveRef.current = false;
+    autosaveRef.current?.notifyEdit();
+  }, []);
+
+  /** Every GPU upload of a mask / paint canvas marks its encoded PNG stale (see saveCurrentProject). */
+  const bumpMaskKeys = useCallback((layerId: string, stack?: MaskComponent[]) => {
+    const cache = encodeCacheRef.current;
+    cache.bump(`mask:${layerId}`);
+    const storeStack = editorStore.getState().layers.find((l) => l.id === layerId)?.maskStack;
+    for (const item of [...(storeStack ?? []), ...(stack ?? [])]) {
+      if (item.kind === 'paint') cache.bump(`item:${item.id}`);
+    }
   }, []);
 
   // Latest rebakeLayerMask (it closes over activeLayerId), for the history handlers.
@@ -480,6 +528,11 @@ export const App: React.FC = () => {
     if (!canvas) return;
     const engine = new ChromaWebGLEngine(canvas);
     engineRef.current = engine;
+    // Every texture upload (here, in handlers, and in history restores) marks the canvas changed.
+    engine.onUpload = (kind, id) => {
+      if (kind === 'mask') bumpMaskKeys(id);
+      else encodeCacheRef.current.bump(`paint:${id}`);
+    };
 
     engine.resize(baseImage.width, baseImage.height);
     engine.uploadImage(baseImage.id, baseImage.source);
@@ -669,13 +722,15 @@ export const App: React.FC = () => {
       }
       if (upload) {
         engineRef.current?.uploadMask(layerId, mc);
+        // The store may not hold `stack` yet; bump its paint items explicitly too.
+        bumpMaskKeys(layerId, stack);
         if (layerId === activeLayerId) {
           setActiveMaskEmpty(isMaskCanvasEmpty(mc));
         }
         requestComposite();
       }
     },
-    [ensureMaskCanvas, ensureMaskItemCanvas, activeLayerId, requestComposite]
+    [ensureMaskCanvas, ensureMaskItemCanvas, activeLayerId, requestComposite, bumpMaskKeys]
   );
   rebakeRef.current = (layerId, stack) => rebakeLayerMask(layerId, stack, true);
 
@@ -739,6 +794,7 @@ export const App: React.FC = () => {
   // Mask Brush / Eraser handlers (integrated cleanly with Mask Stack)
   const handleStrokeStart = useCallback(
     (pt: { x: number; y: number }) => {
+      beginGesture(); // ended by onStrokeEnd (or the window pointerup backstop)
       const target = getTargetMaskLayer();
       if (!target) return;
       pushMaskUndo(target.id);
@@ -837,6 +893,7 @@ export const App: React.FC = () => {
       brushHardness,
       rebakeLayerMask,
       markDirty,
+      beginGesture,
     ]
   );
 
@@ -866,6 +923,8 @@ export const App: React.FC = () => {
   // Color Pen Drawing handlers (auto-creates a new Paint Layer if active layer isn't 'paint')
   const handlePenStart = useCallback(
     (pt: { x: number; y: number }) => {
+      // Before the auto-layer's history push, so the whole pen gesture (layer add + stroke) is one.
+      beginGesture();
       let targetId: string;
       if (activeLayer && activeLayer.kind === 'paint') {
         targetId = activeLayer.id;
@@ -921,6 +980,7 @@ export const App: React.FC = () => {
       penErase,
       markDirty,
       requestComposite,
+      beginGesture,
     ]
   );
 
@@ -2107,105 +2167,145 @@ export const App: React.FC = () => {
   );
 
   // Project Save / Autosave / Open / Create / Delete (IndexedDB)
-  const saveCurrentProject = useCallback(
-    async (isAuto = false) => {
-      setSaveFeedback('saving');
-      try {
-        const canvas = canvasRef.current;
-        let thumbUrl = baseImage.thumbnailUrl;
-        // Capture must stay synchronous (before any await): the drawing buffer is not preserved.
-        if (canvas && renderForCapture()) {
-          const t = document.createElement('canvas');
-          const tw = 440;
-          const th = Math.max(120, Math.round((canvas.height / canvas.width) * tw));
-          t.width = tw;
-          t.height = th;
-          t.getContext('2d')!.drawImage(canvas, 0, 0, tw, th);
-          thumbUrl = t.toDataURL('image/jpeg', 0.8);
-          schedulerRef.current?.invalidatePresent();
-        }
 
-        const masks: Record<string, string> = {};
-        const maskItemPaints: Record<string, string> = {};
-        const paints: Record<string, string> = {};
-        for (const layer of layers) {
-          const mc = maskCanvasesRef.current.get(layer.id);
-          if (mc) masks[layer.id] = mc.toDataURL('image/png');
-          for (const item of layer.maskStack ?? []) {
-            if (item.kind === 'paint') {
-              const ipc = maskItemCanvasesRef.current.get(item.id);
-              if (ipc) maskItemPaints[item.id] = ipc.toDataURL('image/png');
-            }
-          }
-          if (layer.kind === 'paint') {
-            const pc = paintCanvasesRef.current.get(layer.id);
-            if (pc) paints[layer.id] = pc.toDataURL('image/png');
-          }
-        }
+  /**
+   * Saves the current document. Reads everything from the store and refs (never a render
+   * closure), captures the thumbnail and starts every PNG encode synchronously, so the record is
+   * one consistent snapshot. Unchanged canvases reuse their cached Blob. Throws on failure.
+   */
+  const saveCurrentProject = useCallback(async (): Promise<void> => {
+    const s = editorStore.getState();
+    const cache = encodeCacheRef.current;
+    const { projectId: id, baseImage: base, layers: docLayers, layerAssets: assets } = s;
 
-        const serializedAssets: SavedProjectRecord['assets'] = {};
-        for (const layer of layers) {
-          if (layer.kind === 'image' && layer.sourceImageId && layerAssets[layer.sourceImageId]) {
-            const a = layerAssets[layer.sourceImageId];
-            serializedAssets[a.id] = {
-              name: a.name,
-              width: a.width,
-              height: a.height,
-              dataUrl: sourceToDataUrl(a.source, 'image/png'),
-            };
-          }
-        }
+    // Thumbnail: capture must stay synchronous (the drawing buffer is not preserved).
+    let thumbUrl: string | null = null;
+    const canvas = canvasRef.current;
+    if (canvas && renderForCapture()) {
+      thumbUrl = makeThumbnailDataUrl(canvas);
+      schedulerRef.current?.invalidatePresent();
+    }
+    if (!thumbUrl) {
+      thumbUrl = base.thumbnailUrl.startsWith('data:')
+        ? base.thumbnailUrl
+        : makeThumbnailDataUrl(base.source);
+    }
 
-        const record: SavedProjectRecord = {
-          id: projectId,
-          name: projectName.trim() || 'Untitled Project',
-          updatedAt: Date.now(),
-          width: baseImage.width,
-          height: baseImage.height,
-          thumbnailDataUrl: thumbUrl,
-          baseImageDataUrl: sourceToDataUrl(baseImage.source, 'image/png'),
-          baseTone: { ...baseTone },
-          layers,
-          masks,
-          maskItemPaints,
-          paints,
-          assets: serializedAssets,
-        };
-
-        await saveProjectRecord(record);
-        try {
-          localStorage.setItem(LAST_PROJECT_KEY, projectId);
-        } catch {
-          // ignore
-        }
-        hasUserEditedRef.current = false;
-        const updatedList = await listProjects();
-        setSavedProjects(updatedList);
-        setSaveFeedback(isAuto ? 'autosaved' : 'saved');
-        if (saveFeedbackTimerRef.current) {
-          window.clearTimeout(saveFeedbackTimerRef.current);
-        }
-        saveFeedbackTimerRef.current = window.setTimeout(() => {
-          setSaveFeedback('idle');
-          saveFeedbackTimerRef.current = null;
-        }, 1800);
-      } catch {
-        setSaveFeedback('idle');
+    const encode = (key: string, version: number, c: HTMLCanvasElement) =>
+      cache.get(key, version, () => canvasToPngBlob(c));
+    const maskJobs: Array<[string, Promise<Blob>]> = [];
+    const itemJobs: Array<[string, Promise<Blob>]> = [];
+    const paintJobs: Array<[string, Promise<Blob>]> = [];
+    const assetJobs: Array<[string, Promise<Blob>]> = [];
+    for (const layer of docLayers) {
+      const mc = maskCanvasesRef.current.get(layer.id);
+      const mKey = `mask:${layer.id}`;
+      if (mc) maskJobs.push([layer.id, encode(mKey, cache.version(mKey), mc)]);
+      for (const item of layer.maskStack ?? []) {
+        if (item.kind !== 'paint') continue;
+        const ipc = maskItemCanvasesRef.current.get(item.id);
+        const iKey = `item:${item.id}`;
+        if (ipc) itemJobs.push([item.id, encode(iKey, cache.version(iKey), ipc)]);
       }
-    },
-    [projectId, projectName, baseImage, baseTone, layers, layerAssets, renderForCapture]
-  );
+      if (layer.kind === 'paint') {
+        const pc = paintCanvasesRef.current.get(layer.id);
+        const pKey = `paint:${layer.id}`;
+        if (pc) paintJobs.push([layer.id, encode(pKey, cache.version(pKey), pc)]);
+      }
+      if (layer.kind === 'image' && layer.sourceImageId && assets[layer.sourceImageId]) {
+        const a = assets[layer.sourceImageId];
+        if (!assetJobs.some(([aid]) => aid === a.id)) {
+          // Assets never change in place: encoded once per id.
+          assetJobs.push([a.id, cache.get(`asset:${a.id}`, 0, () => sourceToPngBlob(a.source))]);
+        }
+      }
+    }
+    // The base image never changes in place either (crop makes a new id): encoded once per id.
+    const baseJob = cache.get(`base:${base.id}`, 0, () => sourceToPngBlob(base.source));
 
-  const handleSaveProject = useCallback(() => saveCurrentProject(false), [saveCurrentProject]);
+    // Promise.all over every job, so one failed encode can't leave the others' rejections unhandled.
+    const collect = async (jobs: Array<[string, Promise<Blob>]>): Promise<Record<string, Blob>> =>
+      Object.fromEntries(await Promise.all(jobs.map(async ([k, p]) => [k, await p] as const)));
+    const [masks, maskItemPaints, paints, assetBlobs, baseBlob] = await Promise.all([
+      collect(maskJobs),
+      collect(itemJobs),
+      collect(paintJobs),
+      collect(assetJobs),
+      baseJob,
+    ]);
 
-  // Debounced Autosave (1.5s after any edit)
+    const serializedAssets: SavedProjectRecord['assets'] = {};
+    for (const [aid, blob] of Object.entries(assetBlobs)) {
+      const a = assets[aid];
+      serializedAssets[aid] = { name: a.name, width: a.width, height: a.height, dataUrl: blob };
+    }
+
+    const record: SavedProjectRecord = {
+      id,
+      name: s.projectName.trim() || 'Untitled Project',
+      updatedAt: Date.now(),
+      width: base.width,
+      height: base.height,
+      thumbnailDataUrl: thumbUrl,
+      baseImageDataUrl: baseBlob,
+      baseTone: { ...s.baseTone },
+      layers: docLayers,
+      masks,
+      maskItemPaints,
+      paints,
+      assets: serializedAssets,
+    };
+
+    await saveProjectRecord(record); // throws on failure (e.g. QuotaExceededError)
+    try {
+      localStorage.setItem(LAST_PROJECT_KEY, id);
+    } catch {
+      // ignore
+    }
+    try {
+      setSavedProjects(await listProjectMeta());
+    } catch (err) {
+      console.error('[projects] could not refresh the project list', err);
+    }
+  }, [renderForCapture]);
+  saveImplRef.current = saveCurrentProject;
+
+  onSaveStatusRef.current = (st: AutosaveStatus) => {
+    if (saveFeedbackTimerRef.current) {
+      window.clearTimeout(saveFeedbackTimerRef.current);
+      saveFeedbackTimerRef.current = null;
+    }
+    if (st === 'saved') {
+      setSaveFeedback(manualSaveRef.current ? 'saved' : 'autosaved');
+      saveFeedbackTimerRef.current = window.setTimeout(() => {
+        setSaveFeedback('idle');
+        saveFeedbackTimerRef.current = null;
+      }, 1800);
+    } else {
+      setSaveFeedback(st); // 'error' stays until the next save starts
+    }
+  };
+
+  /** Manual save (Save button, Ctrl+S): saves even with nothing dirty. Never rejects. */
+  const handleSaveProject = useCallback(async () => {
+    manualSaveRef.current = true;
+    try {
+      await autosaveRef.current?.saveNow();
+    } finally {
+      manualSaveRef.current = false;
+    }
+  }, []);
+
+  // Window-level backstop: a gesture whose end handler did not run must not block autosave forever.
   useEffect(() => {
-    if (viewMode !== 'editor' || !hasUserEditedRef.current || dirtyTick === 0) return;
-    const timer = window.setTimeout(() => {
-      saveCurrentProject(true);
-    }, 1500);
-    return () => window.clearTimeout(timer);
-  }, [dirtyTick, viewMode, saveCurrentProject]);
+    const onUp = () => endGesture();
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [endGesture]);
 
   /** Revoke blob thumbnail URLs of the current project's assets, except any object reused by the incoming project. */
   const releaseCurrentAssetUrls = (nextBase: ImageAsset, nextAssets: Record<string, ImageAsset>) => {
@@ -2221,6 +2321,12 @@ export const App: React.FC = () => {
     maskItemCanvasesRef.current.clear();
     paintCanvasesRef.current.clear();
     historyRef.current?.clear();
+    // New document: fresh encode cache and a fresh (clean) autosave controller. A save already in
+    // flight finishes for the old project; its late encodes are dropped by the cache's clear().
+    encodeCacheRef.current.clear();
+    autosaveRef.current?.dispose();
+    autosaveRef.current = makeAutosave();
+    gestureActiveRef.current = false;
     setSampledColor(null);
     setActiveMaskItemId(null);
     setSelectedBezierNodeId(null);
@@ -2235,7 +2341,6 @@ export const App: React.FC = () => {
     maskCanvasesRef.current.set(firstLayerId, mc);
 
     releaseCurrentAssetUrls(asset, {});
-    hasUserEditedRef.current = true;
     setProjectId(newProjId);
     setProjectName(asset.name);
     setBaseImage(asset);
@@ -2261,7 +2366,8 @@ export const App: React.FC = () => {
     setActiveLayerId(firstLayerId);
     setProjectLoadNonce((n) => n + 1);
     setViewMode('editor');
-    setDirtyTick((t) => t + 1);
+    // A new project is unsaved until its first autosave.
+    markDirty();
   }, []);
 
   const handleCreateProjectFromFile = useCallback(
@@ -2272,128 +2378,155 @@ export const App: React.FC = () => {
     [handleCreateProjectFromAsset]
   );
 
-  const handleOpenSavedProject = useCallback(async (record: SavedProjectRecord) => {
+  /** Opens a full record (from IndexedDB or an imported JSON). Image refs may be Blobs or data URLs. */
+  const openProjectRecord = useCallback(async (record: SavedProjectRecord) => {
     resetProjectCanvases();
-    const baseImgEl = await loadDataUrlAsImage(record.baseImageDataUrl);
-    const loadedBase: ImageAsset = {
-      id: `base-${record.id}`,
-      name: record.name,
-      width: record.width,
-      height: record.height,
-      source: baseImgEl,
-      thumbnailUrl: record.thumbnailDataUrl,
-    };
-
-    const loadedAssets: Record<string, ImageAsset> = {};
-    for (const [assetId, info] of Object.entries(record.assets || {})) {
-      const imgEl = await loadDataUrlAsImage(info.dataUrl);
-      loadedAssets[assetId] = {
-        id: assetId,
-        name: info.name,
-        width: info.width,
-        height: info.height,
-        source: imgEl,
-        thumbnailUrl: info.dataUrl,
-      };
-    }
-
-    const migratedLayers: EffectLayer[] = [];
-    for (const layer of record.layers) {
-      const mc = createMaskCanvas(record.width, record.height, false);
-      if (record.masks[layer.id]) {
-        const mImg = await loadDataUrlAsImage(record.masks[layer.id]);
-        mc.getContext('2d')!.drawImage(mImg, 0, 0, record.width, record.height);
-      }
-      maskCanvasesRef.current.set(layer.id, mc);
-
-      let maskStack = layer.maskStack ? cloneMaskStack(layer.maskStack) : undefined;
-      if (maskStack) {
-        for (const item of maskStack) {
-          if (item.kind === 'paint') {
-            const ipc = createMaskCanvas(record.width, record.height, false);
-            if (record.maskItemPaints?.[item.id]) {
-              const pImg = await loadDataUrlAsImage(record.maskItemPaints[item.id]);
-              ipc.getContext('2d')!.drawImage(pImg, 0, 0, record.width, record.height);
-            }
-            maskItemCanvasesRef.current.set(item.id, ipc);
-          }
-        }
-        if (maskStack.length > 0) {
-          compositeMaskStack(mc, maskStack, maskItemCanvasesRef.current, baseImgEl);
-        }
-      } else if (record.masks[layer.id] && !isMaskCanvasEmpty(mc)) {
-        const compId = makeMaskComponentId();
-        const ipc = copyMaskCanvas(mc);
-        maskItemCanvasesRef.current.set(compId, ipc);
-        maskStack = [
-          {
-            id: compId,
-            name: 'Painted Mask',
-            kind: 'paint',
-            op: 'add',
-            enabled: true,
-            invert: false,
-            feather: 0,
-            opacity: 1,
-          },
-        ];
-      } else {
-        maskStack = [];
-      }
-
-      if (layer.kind === 'paint') {
-        const pc = createPaintCanvas(record.width, record.height);
-        if (record.paints?.[layer.id]) {
-          const pImg = await loadDataUrlAsImage(record.paints[layer.id]);
-          pc.getContext('2d')!.drawImage(pImg, 0, 0, record.width, record.height);
-        }
-        paintCanvasesRef.current.set(layer.id, pc);
-      }
-
-      migratedLayers.push({
-        ...layer,
-        maskStack,
-        transform: { ...DEFAULT_TRANSFORM, ...layer.transform },
-        effects: { ...DEFAULT_EFFECTS, ...layer.effects },
-      });
-    }
-
-    releaseCurrentAssetUrls(loadedBase, loadedAssets);
-    hasUserEditedRef.current = false;
+    loadingProjectsRef.current++;
     try {
-      localStorage.setItem(LAST_PROJECT_KEY, record.id);
-    } catch {
-      // ignore
-    }
-    setProjectId(record.id);
-    setProjectName(record.name);
-    setBaseImage(loadedBase);
-    setLayerAssets(loadedAssets);
-    setBaseTone({ ...DEFAULT_BASE_TONE, ...record.baseTone });
-    setLayers(migratedLayers);
-    const topLayer = migratedLayers.length > 0 ? migratedLayers[migratedLayers.length - 1] : null;
-    setActiveLayerId(topLayer?.id ?? null);
-    setActiveMaskItemId(topLayer?.maskStack?.[topLayer.maskStack.length - 1]?.id ?? null);
-    setProjectLoadNonce((n) => n + 1);
-    setViewMode('editor');
-  }, []);
+      const baseImgEl = await loadImageRef(record.baseImageDataUrl);
+      const loadedBase: ImageAsset = {
+        id: `base-${record.id}`,
+        name: record.name,
+        width: record.width,
+        height: record.height,
+        source: baseImgEl,
+        thumbnailUrl: record.thumbnailDataUrl,
+      };
 
-  // Load saved projects & auto-restore last active project on mount
-  useEffect(() => {
-    listProjects().then((items) => {
-      setSavedProjects(items);
-      try {
-        const lastId = localStorage.getItem(LAST_PROJECT_KEY);
-        if (lastId) {
-          const found = items.find((p) => p.id === lastId);
-          if (found) {
-            handleOpenSavedProject(found);
-          }
+      const loadedAssets: Record<string, ImageAsset> = {};
+      for (const [assetId, info] of Object.entries(record.assets || {})) {
+        const imgEl = await loadImageRef(info.dataUrl);
+        loadedAssets[assetId] = {
+          id: assetId,
+          name: info.name,
+          width: info.width,
+          height: info.height,
+          source: imgEl,
+          // A Blob gets its own object URL (loadImageRef revokes its temporary one); it is revoked
+          // by releaseCurrentAssetUrls on the next project switch.
+          thumbnailUrl: typeof info.dataUrl === 'string' ? info.dataUrl : URL.createObjectURL(info.dataUrl),
+        };
+      }
+
+      const migratedLayers: EffectLayer[] = [];
+      for (const layer of record.layers) {
+        const mc = createMaskCanvas(record.width, record.height, false);
+        if (record.masks[layer.id]) {
+          const mImg = await loadImageRef(record.masks[layer.id]);
+          mc.getContext('2d')!.drawImage(mImg, 0, 0, record.width, record.height);
         }
+        maskCanvasesRef.current.set(layer.id, mc);
+
+        let maskStack = layer.maskStack ? cloneMaskStack(layer.maskStack) : undefined;
+        if (maskStack) {
+          for (const item of maskStack) {
+            if (item.kind === 'paint') {
+              const ipc = createMaskCanvas(record.width, record.height, false);
+              if (record.maskItemPaints?.[item.id]) {
+                const pImg = await loadImageRef(record.maskItemPaints[item.id]);
+                ipc.getContext('2d')!.drawImage(pImg, 0, 0, record.width, record.height);
+              }
+              maskItemCanvasesRef.current.set(item.id, ipc);
+            }
+          }
+          if (maskStack.length > 0) {
+            compositeMaskStack(mc, maskStack, maskItemCanvasesRef.current, baseImgEl);
+          }
+        } else if (record.masks[layer.id] && !isMaskCanvasEmpty(mc)) {
+          const compId = makeMaskComponentId();
+          const ipc = copyMaskCanvas(mc);
+          maskItemCanvasesRef.current.set(compId, ipc);
+          maskStack = [
+            {
+              id: compId,
+              name: 'Painted Mask',
+              kind: 'paint',
+              op: 'add',
+              enabled: true,
+              invert: false,
+              feather: 0,
+              opacity: 1,
+            },
+          ];
+        } else {
+          maskStack = [];
+        }
+
+        if (layer.kind === 'paint') {
+          const pc = createPaintCanvas(record.width, record.height);
+          if (record.paints?.[layer.id]) {
+            const pImg = await loadImageRef(record.paints[layer.id]);
+            pc.getContext('2d')!.drawImage(pImg, 0, 0, record.width, record.height);
+          }
+          paintCanvasesRef.current.set(layer.id, pc);
+        }
+
+        migratedLayers.push({
+          ...layer,
+          maskStack,
+          transform: { ...DEFAULT_TRANSFORM, ...layer.transform },
+          effects: { ...DEFAULT_EFFECTS, ...layer.effects },
+        });
+      }
+
+      // Seed the encode cache with the stored base / asset Blobs so the next save re-uses them.
+      const cache = encodeCacheRef.current;
+      const base = record.baseImageDataUrl;
+      if (base instanceof Blob) void cache.get(`base:${loadedBase.id}`, 0, () => Promise.resolve(base));
+      for (const [assetId, info] of Object.entries(record.assets || {})) {
+        const ref = info.dataUrl;
+        if (ref instanceof Blob) void cache.get(`asset:${assetId}`, 0, () => Promise.resolve(ref));
+      }
+
+      releaseCurrentAssetUrls(loadedBase, loadedAssets);
+      try {
+        localStorage.setItem(LAST_PROJECT_KEY, record.id);
       } catch {
         // ignore
       }
-    });
+      setProjectId(record.id);
+      setProjectName(record.name);
+      setBaseImage(loadedBase);
+      setLayerAssets(loadedAssets);
+      setBaseTone({ ...DEFAULT_BASE_TONE, ...record.baseTone });
+      setLayers(migratedLayers);
+      const topLayer = migratedLayers.length > 0 ? migratedLayers[migratedLayers.length - 1] : null;
+      setActiveLayerId(topLayer?.id ?? null);
+      setActiveMaskItemId(topLayer?.maskStack?.[topLayer.maskStack.length - 1]?.id ?? null);
+      setProjectLoadNonce((n) => n + 1);
+      setViewMode('editor');
+    } finally {
+      loadingProjectsRef.current--;
+    }
+  }, []);
+
+  /** Dashboard "Open" and auto-restore: the dashboard holds only metadata, so fetch the record. */
+  const handleOpenSavedProject = useCallback(
+    async (id: string) => {
+      const record = await getProject(id);
+      if (!record) {
+        setSavedProjects(await listProjectMeta());
+        return;
+      }
+      await openProjectRecord(record);
+    },
+    [openProjectRecord]
+  );
+
+  // Load the project list & auto-restore the last active project on mount
+  useEffect(() => {
+    listProjectMeta()
+      .then((items) => {
+        setSavedProjects(items);
+        let lastId: string | null = null;
+        try {
+          lastId = localStorage.getItem(LAST_PROJECT_KEY);
+        } catch {
+          // ignore
+        }
+        if (lastId && items.some((p) => p.id === lastId)) return handleOpenSavedProject(lastId);
+      })
+      .catch((err) => console.error('[projects] could not load saved projects', err));
   }, [handleOpenSavedProject]);
 
   const handleDeleteProject = useCallback(
@@ -2413,7 +2546,7 @@ export const App: React.FC = () => {
           } catch {
             // ignore
           }
-          const updated = await listProjects();
+          const updated = await listProjectMeta();
           setSavedProjects(updated);
         },
       });
@@ -2421,7 +2554,11 @@ export const App: React.FC = () => {
     [savedProjects]
   );
 
-  const handleExportProjectJson = useCallback((record: SavedProjectRecord) => {
+  /** Portable JSON: every stored Blob becomes a data URL. */
+  const handleExportProjectJson = useCallback(async (id: string) => {
+    const stored = await getProject(id);
+    if (!stored) return;
+    const record = await toPortableRecord(stored);
     const blob = new Blob([JSON.stringify(record, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -2437,20 +2574,21 @@ export const App: React.FC = () => {
         const text = await file.text();
         const parsed = JSON.parse(text) as SavedProjectRecord;
         if (!parsed || !parsed.baseImageDataUrl || !Array.isArray(parsed.layers)) return;
+        // Data-URL strings are valid ImageRefs: stored as-is; the next save converts them to Blobs.
         const imported: SavedProjectRecord = {
           ...parsed,
           id: `proj-${Date.now()}`,
           updatedAt: Date.now(),
         };
         await saveProjectRecord(imported);
-        const updatedList = await listProjects();
+        const updatedList = await listProjectMeta();
         setSavedProjects(updatedList);
-        await handleOpenSavedProject(imported);
-      } catch {
-        // ignore invalid project json
+        await openProjectRecord(imported);
+      } catch (err) {
+        console.error('[projects] could not import project JSON', err);
       }
     },
-    [handleOpenSavedProject]
+    [openProjectRecord]
   );
 
   // Full-resolution PNG export
@@ -2465,10 +2603,12 @@ export const App: React.FC = () => {
     a.click();
   }, [renderForCapture, projectName]);
 
-  // Clean up save feedback timer & warn on unload only if recent edits haven't autosaved yet
+  // Warn on unload while edits are unsaved (pending autosave, save in flight, or a failed save).
+  // Cleanup clears the feedback timer and the autosave timer (the instance stays usable, so a
+  // StrictMode re-mount keeps working).
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasUserEditedRef.current) {
+      if (autosaveRef.current?.hasUnsaved()) {
         e.preventDefault();
       }
     };
@@ -2478,6 +2618,7 @@ export const App: React.FC = () => {
       if (saveFeedbackTimerRef.current) {
         window.clearTimeout(saveFeedbackTimerRef.current);
       }
+      autosaveRef.current?.dispose();
     };
   }, []);
 
@@ -2669,8 +2810,12 @@ export const App: React.FC = () => {
           <button
             className="btn"
             onClick={async () => {
-              if (hasUserEditedRef.current) {
-                await saveCurrentProject(true);
+              const autosave = autosaveRef.current;
+              if (autosave?.hasUnsaved()) {
+                await autosave.saveNow();
+                // Stay in the editor if the save failed: the dashboard could open another project
+                // over the unsaved edits. "Save failed" is showing on the Save button.
+                if (autosave.hasUnsaved()) return;
               }
               setViewMode('dashboard');
             }}
@@ -2691,22 +2836,36 @@ export const App: React.FC = () => {
           />
 
           <button
-            className={`btn ${saveFeedback === 'saved' || saveFeedback === 'autosaved' ? 'active' : ''}`}
+            className={`btn ${
+              saveFeedback === 'error'
+                ? 'active-magenta'
+                : saveFeedback === 'saved' || saveFeedback === 'autosaved'
+                  ? 'active'
+                  : ''
+            }`}
             onClick={handleSaveProject}
-            title="Save project to Projects Dashboard (Ctrl+S)"
+            title={
+              saveFeedback === 'error'
+                ? 'The last save failed (for example, browser storage is full). Your edits are not saved yet. Click to retry (Ctrl+S).'
+                : 'Save project to Projects Dashboard (Ctrl+S)'
+            }
           >
-            {saveFeedback === 'saved' || saveFeedback === 'autosaved' ? (
+            {saveFeedback === 'error' ? (
+              <AlertTriangle size={13} />
+            ) : saveFeedback === 'saved' || saveFeedback === 'autosaved' ? (
               <Check size={13} />
             ) : (
               <Save size={13} />
             )}
             {saveFeedback === 'saving'
               ? 'Saving...'
-              : saveFeedback === 'autosaved'
-                ? 'Autosaved'
-                : saveFeedback === 'saved'
-                  ? 'Saved'
-                  : 'Save'}
+              : saveFeedback === 'error'
+                ? 'Save failed'
+                : saveFeedback === 'autosaved'
+                  ? 'Autosaved'
+                  : saveFeedback === 'saved'
+                    ? 'Saved'
+                    : 'Save'}
           </button>
         </div>
 
@@ -2934,8 +3093,10 @@ export const App: React.FC = () => {
               : null
           }
           onTransformStart={() => {
+            beginGesture();
             if (activeLayerId) pushTransformUndo(activeLayerId);
           }}
+          onTransformEnd={endGesture}
           onUpdateTransform={(patch) => {
             if (activeLayerId) handleUpdateLayerTransform(activeLayerId, patch);
           }}
@@ -2943,11 +3104,13 @@ export const App: React.FC = () => {
           onStrokeMove={handleStrokeMove}
           onStrokeEnd={() => {
             activeStrokePaintRef.current = null;
+            endGesture();
           }}
           onPenStart={handlePenStart}
           onPenMove={handlePenMove}
           onPenEnd={() => {
             activePenLayerIdRef.current = null;
+            endGesture();
           }}
           onShapeComplete={handleShapeComplete}
           onColorRangePick={handleColorRangePick}
