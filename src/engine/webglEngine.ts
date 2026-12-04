@@ -872,6 +872,11 @@ export class ChromaWebGLEngine {
     this.onUpload?.('image', id);
   }
 
+  /** True if an image texture (base image, asset or paint layer) is uploaded under `id`. */
+  public hasImage(id: string): boolean {
+    return this.imageTextures.has(id);
+  }
+
   public deleteImage(id: string): void {
     const entry = this.imageTextures.get(id);
     if (entry) {

@@ -49,6 +49,15 @@ export const VIEW_KEYS: readonly (keyof ViewSlice)[] = [
   'viewMode', 'zoom', 'pan', 'showMaskOverlay', 'showMaskOutline', 'compareEnabled', 'splitX',
 ];
 
+type SliceKey = keyof (DocumentSlice & ViewSlice);
+
+/** Fields read by the composite pass (or uploaded for it): a change re-composites. */
+export const COMPOSITE_KEYS: readonly SliceKey[] = ['baseImage', 'layerAssets', 'baseTone', 'layers'];
+/** Fields read only by the display pass (the active layer's mask overlay / outline): re-present. */
+export const PRESENT_KEYS: readonly SliceKey[] = [...VIEW_KEYS, 'activeLayerId'];
+/** Fields that never change pixels (no render). */
+export const NON_RENDER_KEYS: readonly SliceKey[] = ['projectId', 'projectName'];
+
 function resolve<T>(u: Updater<T>, prev: T): T {
   return typeof u === 'function' ? (u as (p: T) => T)(prev) : u;
 }

@@ -285,7 +285,8 @@ export function createAppHistoryHandlers(deps: AppHistoryDeps): Record<string, S
       // crop undo may have replaced the canvas objects the snapshot still references.
       const nextLayers = p.layers.map((l) => current.get(l.id) ?? l);
 
-      // Layers that leave the list (an undone add): drop their canvases and free their textures.
+      // Layers that leave the list (an undone add, a redone delete): drop their canvases and free
+      // their mask, paint and (unshared) image textures.
       for (const removed of s.layers) {
         if (restoredIds.has(removed.id)) continue;
         for (const item of removed.maskStack ?? []) {
@@ -298,17 +299,26 @@ export function createAppHistoryHandlers(deps: AppHistoryDeps): Record<string, S
         for (const imageId of tex.imageIds) engine?.deleteImage(imageId);
       }
 
-      // Layers that come back (an undone delete): put their canvases back where missing.
+      // Layers that come back (an undone delete): put their canvases back where missing. Only
+      // these need texture uploads; layers present before and after keep theirs.
+      const restored = new Set<string>();
       for (const layer of nextLayers) {
+        if (!current.has(layer.id)) restored.add(layer.id);
         const mc = p.masks.get(layer.id);
-        if (mc && !maskCanvases.has(layer.id)) maskCanvases.set(layer.id, mc);
+        if (mc && !maskCanvases.has(layer.id)) {
+          maskCanvases.set(layer.id, mc);
+          restored.add(layer.id);
+        }
         for (const item of layer.maskStack ?? []) {
           if (item.kind !== 'paint') continue;
           const ic = p.maskItems.get(item.id);
           if (ic && !maskItemCanvases.has(item.id)) maskItemCanvases.set(item.id, ic);
         }
         const pc = p.paints.get(layer.id);
-        if (pc && !paintCanvases.has(layer.id)) paintCanvases.set(layer.id, pc);
+        if (pc && !paintCanvases.has(layer.id)) {
+          paintCanvases.set(layer.id, pc);
+          restored.add(layer.id);
+        }
       }
 
       s.setLayers(nextLayers);
@@ -318,10 +328,12 @@ export function createAppHistoryHandlers(deps: AppHistoryDeps): Record<string, S
           : nextLayers[nextLayers.length - 1]?.id ?? null
       );
 
-      // Re-upload every mask and paint texture, plus image textures from layerAssets.
+      // Upload the restored layers' mask and paint textures, and their image textures from
+      // layerAssets (the asset texture was freed with the layer unless another layer shares it).
       if (engine) {
         const assets = s.layerAssets;
         for (const layer of nextLayers) {
+          if (!restored.has(layer.id)) continue;
           const mc = maskCanvases.get(layer.id);
           if (mc) engine.uploadMask(layer.id, mc);
           if (layer.kind === 'paint') {
@@ -329,7 +341,7 @@ export function createAppHistoryHandlers(deps: AppHistoryDeps): Record<string, S
             if (pc) engine.uploadImage(layer.id, pc);
           } else if (layer.kind === 'image' && layer.sourceImageId) {
             const asset = assets[layer.sourceImageId];
-            if (asset) engine.uploadImage(asset.id, asset.source);
+            if (asset && !engine.hasImage(asset.id)) engine.uploadImage(asset.id, asset.source);
           }
         }
       }

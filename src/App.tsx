@@ -38,7 +38,7 @@ import { PRESETS, mergePresetEffects } from './presets';
 import { ChromaWebGLEngine, type PresentOptions } from './engine/webglEngine';
 import { createRenderScheduler, type RenderScheduler } from './editor/render/scheduler';
 import { editorStore, useEditor, starterSamples, INITIAL_MASK_ITEM_ID } from './editor/appStore';
-import { DOCUMENT_KEYS, VIEW_KEYS } from './editor/store';
+import { COMPOSITE_KEYS, PRESENT_KEYS } from './editor/store';
 import { releaseAssetUrl, texturesForLayer } from './editor/assets';
 import { createHistory, type History } from './editor/history/history';
 import { cloneMaskStack, createAppHistoryHandlers, HISTORY_KINDS } from './editor/history/appHandlers';
@@ -559,9 +559,11 @@ export const App: React.FC = () => {
     engine.resize(baseImage.width, baseImage.height);
     engine.uploadImage(baseImage.id, baseImage.source);
 
-    // Upload all secondary PNG/SVG assets
+    // Upload the PNG/SVG assets current layers use. An asset kept only for undo (its image layer
+    // was deleted) is uploaded by the layerList history apply when that layer comes back.
+    const usedAssetIds = new Set(layers.map((l) => l.sourceImageId));
     Object.values(layerAssets).forEach((asset) => {
-      engine.uploadImage(asset.id, asset.source);
+      if (usedAssetIds.has(asset.id)) engine.uploadImage(asset.id, asset.source);
     });
 
     // Upload masks & paint canvases for all current layers
@@ -596,10 +598,11 @@ export const App: React.FC = () => {
     });
     schedulerRef.current = scheduler;
 
-    // Document changes need a re-composite; view-only changes just re-present.
+    // Pixel-affecting changes re-composite; display-only changes (view, active layer's overlay /
+    // outline) just re-present; projectId / projectName never render.
     const unsubscribe = editorStore.subscribe((s, prev) => {
-      if (DOCUMENT_KEYS.some((k) => s[k] !== prev[k])) scheduler.invalidateComposite();
-      else if (VIEW_KEYS.some((k) => s[k] !== prev[k])) scheduler.invalidatePresent();
+      if (COMPOSITE_KEYS.some((k) => s[k] !== prev[k])) scheduler.invalidateComposite();
+      else if (PRESENT_KEYS.some((k) => s[k] !== prev[k])) scheduler.invalidatePresent();
     });
 
     scheduler.invalidateComposite();
@@ -654,14 +657,20 @@ export const App: React.FC = () => {
     fitToViewport(baseImage.width, baseImage.height);
   }, [baseImage.id, baseImage.width, baseImage.height, viewMode, projectLoadNonce]);
 
-  // Keep uploaded PNG/SVG assets synced to WebGL textures
+  // Upload PNG/SVG assets that a current layer uses but that have no texture yet (e.g. after a
+  // project opens in the editor). Assets are immutable per id, so an existing texture is current;
+  // assets only the undo history references are left to the layerList history apply.
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || viewMode !== 'editor') return;
+    const usedAssetIds = new Set(editorStore.getState().layers.map((l) => l.sourceImageId));
+    let uploaded = false;
     Object.values(layerAssets).forEach((asset) => {
+      if (!usedAssetIds.has(asset.id) || engine.hasImage(asset.id)) return;
       engine.uploadImage(asset.id, asset.source);
+      uploaded = true;
     });
-    requestComposite();
+    if (uploaded) requestComposite();
   }, [layerAssets, viewMode]);
 
   // Subtle marching-ants animation only when an active non-empty mask outline is visible.

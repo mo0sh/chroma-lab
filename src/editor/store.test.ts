@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { StoreApi } from 'zustand/vanilla';
-import { DOCUMENT_KEYS, VIEW_KEYS, createEditorStore, type DocumentSlice, type EditorState, type ViewSlice } from './store';
+import {
+  COMPOSITE_KEYS, DOCUMENT_KEYS, NON_RENDER_KEYS, PRESENT_KEYS, VIEW_KEYS, createEditorStore, type DocumentSlice, type EditorState, type ViewSlice,
+} from './store';
 import { DEFAULT_BASE_TONE, DEFAULT_TRANSFORM, type EffectLayer, type ImageAsset } from '../types';
 import { mergePresetEffects } from '../presets';
 
@@ -40,5 +42,13 @@ describe('createEditorStore', () => {
   it('DOCUMENT_KEYS and VIEW_KEYS cover every slice field exactly once', () => {
     expect(new Set([...DOCUMENT_KEYS, ...VIEW_KEYS]).size).toBe(DOCUMENT_KEYS.length + VIEW_KEYS.length);
     expect([...DOCUMENT_KEYS, ...VIEW_KEYS].sort()).toEqual(Object.keys(fixture).sort());
+  });
+  it('COMPOSITE_KEYS, PRESENT_KEYS and NON_RENDER_KEYS put every slice field in exactly one bucket', () => {
+    const all = [...COMPOSITE_KEYS, ...PRESENT_KEYS, ...NON_RENDER_KEYS];
+    expect(new Set(all).size).toBe(all.length);
+    expect([...all].sort()).toEqual(Object.keys(fixture).sort());
+    // The active layer only drives the display pass (mask overlay / outline); names never render.
+    expect(PRESENT_KEYS).toContain('activeLayerId');
+    expect(NON_RENDER_KEYS).toEqual(expect.arrayContaining(['projectId', 'projectName']));
   });
 });
