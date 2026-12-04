@@ -9,15 +9,16 @@ import {
   Download,
   FileUp,
 } from 'lucide-react';
-import { ImageAsset, SavedProjectRecord } from '../types';
+import { ImageAsset, ProjectMeta } from '../types';
 
 interface ProjectsDashboardProps {
-  projects: SavedProjectRecord[];
+  /** Metadata only (projectMeta store); full records are fetched by id on open / export. */
+  projects: ProjectMeta[];
   activeProjectId: string | null;
   starterSamples: ImageAsset[];
-  onOpenProject: (project: SavedProjectRecord) => void;
+  onOpenProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
-  onExportProjectJson: (project: SavedProjectRecord) => void;
+  onExportProjectJson: (id: string) => void;
   onImportProjectJson: (file: File) => void;
   onCreateFromFile: (file: File) => void;
   onCreateFromSample: (sample: ImageAsset) => void;
@@ -145,7 +146,7 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
             <div
               key={proj.id}
               className={`project-card ${proj.id === activeProjectId ? 'current' : ''}`}
-              onClick={() => onOpenProject(proj)}
+              onClick={() => onOpenProject(proj.id)}
             >
               <div className="project-thumb-wrap">
                 <img src={proj.thumbnailDataUrl} alt={proj.name} className="project-thumb" />
@@ -160,10 +161,12 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
                   <span>
                     {proj.width}×{proj.height}
                   </span>
-                  <span>
-                    <Layers size={10} style={{ verticalAlign: '-1px', marginRight: 2 }} />
-                    {proj.layers.length}
-                  </span>
+                  {proj.layerCount !== undefined && (
+                    <span>
+                      <Layers size={10} style={{ verticalAlign: '-1px', marginRight: 2 }} />
+                      {proj.layerCount}
+                    </span>
+                  )}
                   <span>{formatRelativeDate(proj.updatedAt)}</span>
                 </div>
               </div>
@@ -173,7 +176,7 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
                   className="btn xs active"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onOpenProject(proj);
+                    onOpenProject(proj.id);
                   }}
                 >
                   <FolderOpen size={11} /> Open
@@ -183,7 +186,7 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
                     className="icon-btn-tiny"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onExportProjectJson(proj);
+                      onExportProjectJson(proj.id);
                     }}
                     title="Download portable .chromalab.json container"
                   >

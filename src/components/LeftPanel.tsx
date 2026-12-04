@@ -22,6 +22,7 @@ import {
   ClipboardPaste,
   FlipHorizontal2,
   Undo2,
+  Redo2,
   Sparkles,
   Layers,
   ChevronUp,
@@ -150,6 +151,8 @@ interface LeftPanelProps {
   hasCopiedMask: boolean;
   onUndo: () => void;
   canUndo: boolean;
+  onRedo: () => void;
+  canRedo: boolean;
 }
 
 const BLEND_MODES: Array<{ value: BlendMode; label: string }> = [
@@ -308,6 +311,8 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   hasCopiedMask,
   onUndo,
   canUndo,
+  onRedo,
+  canRedo,
 }) => {
   const [toneAutoOpen, setToneAutoOpen] = useState(false);
   const [transformOpen, setTransformOpen] = useState(false);
@@ -365,14 +370,24 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
       <div className="panel-section">
         <div className="section-header">
           <span className="section-title">Tools &amp; Mask</span>
-          <button
-            className="btn xs"
-            onClick={onUndo}
-            disabled={!canUndo}
-            title="Undo Mask, Pen, Transform, or FX (Ctrl+Z)"
-          >
-            <Undo2 size={12} /> Undo
-          </button>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button
+              className="btn xs"
+              onClick={onUndo}
+              disabled={!canUndo}
+              title="Undo (Ctrl+Z)"
+            >
+              <Undo2 size={12} /> Undo
+            </button>
+            <button
+              className="btn xs"
+              onClick={onRedo}
+              disabled={!canRedo}
+              title="Redo (Ctrl+Shift+Z / Ctrl+Y)"
+            >
+              <Redo2 size={12} /> Redo
+            </button>
+          </div>
         </div>
 
         <div className="tool-grid">

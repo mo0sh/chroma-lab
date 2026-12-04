@@ -6,6 +6,11 @@ interface ConfirmModalProps {
   title: string;
   message: string;
   confirmLabel?: string;
+  cancelLabel?: string;
+  /** Which button gets keyboard focus (Enter/Space). Use 'cancel' when confirming is destructive. */
+  defaultFocus?: 'cancel' | 'confirm';
+  /** 'notice' shows a single neutral OK button (an error notice): it calls onConfirm. */
+  variant?: 'confirm' | 'notice';
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -14,7 +19,10 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   open,
   title,
   message,
-  confirmLabel = 'Delete',
+  confirmLabel,
+  cancelLabel = 'Cancel',
+  defaultFocus = 'confirm',
+  variant = 'confirm',
   onConfirm,
   onCancel,
 }) => {
@@ -29,6 +37,8 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
 
   if (!open) return null;
 
+  const notice = variant === 'notice';
+
   return (
     <div className="modal-backdrop" onClick={onCancel}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
@@ -38,12 +48,20 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         </div>
         <p className="modal-body">{message}</p>
         <div className="modal-actions">
-          <button className="btn" onClick={onCancel}>
-            Cancel
-          </button>
-          <button className="btn danger-solid" onClick={onConfirm} autoFocus>
-            {confirmLabel}
-          </button>
+          {notice ? (
+            <button className="btn primary" onClick={onConfirm} autoFocus>
+              {confirmLabel ?? 'OK'}
+            </button>
+          ) : (
+            <>
+              <button className="btn" onClick={onCancel} autoFocus={defaultFocus === 'cancel'}>
+                {cancelLabel}
+              </button>
+              <button className="btn danger-solid" onClick={onConfirm} autoFocus={defaultFocus === 'confirm'}>
+                {confirmLabel ?? 'Delete'}
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>
