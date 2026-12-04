@@ -81,6 +81,7 @@ import {
   makeThumbnailDataUrl,
   saveProjectRecord,
   sourceToPngBlob,
+  subscribeDbBlocked,
   toPortableRecord,
 } from './storage/projectStore';
 import { isolateObjectInPreselection } from './engine/aiRefine';
@@ -103,6 +104,10 @@ interface ConfirmDialogState {
   message: string;
   confirmLabel: string;
   cancelLabel?: string;
+  /** Focused button; defaults to 'confirm'. Use 'cancel' when confirming loses work. */
+  defaultFocus?: 'cancel' | 'confirm';
+  /** 'notice': a single OK button (error feedback). */
+  variant?: 'confirm' | 'notice';
   onConfirm: () => void;
 }
 
@@ -253,6 +258,19 @@ export const App: React.FC = () => {
   );
   const [projectLoadNonce, setProjectLoadNonce] = useState(0);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  // True while IndexedDB cannot open because another tab blocks the v1 -> v2 upgrade.
+  const [storageBlocked, setStorageBlocked] = useState(false);
+
+  /** Shows an error notice (single OK button) through the shared modal. */
+  const showNotice = useCallback((title: string, message: string) => {
+    setConfirmDialog({
+      title,
+      message,
+      confirmLabel: 'OK',
+      variant: 'notice',
+      onConfirm: () => setConfirmDialog(null),
+    });
+  }, []);
 
   const [customPresets, setCustomPresets] = useState<Preset[]>(() => loadStoredCustomPresets());
   const allPresets = useMemo(() => [...PRESETS, ...customPresets], [customPresets]);
@@ -324,6 +342,9 @@ export const App: React.FC = () => {
   // resetProjectCanvases on project switch). Autosave waits while a gesture or a load is running.
   const gestureActiveRef = useRef(false);
   const loadingProjectsRef = useRef(0); // opens in progress (a counter: StrictMode can overlap two)
+  // Open generation: bumped when an open starts and when a new project is created. An open (or an
+  // AI isolate) that finds it changed after an await was superseded and must not commit.
+  const openSeqRef = useRef(0);
   const manualSaveRef = useRef(false);
   const encodeCacheRef = useRef<EncodeCache>(createEncodeCache());
   const saveImplRef = useRef<() => Promise<void>>(() => Promise.resolve());
@@ -1651,15 +1672,31 @@ export const App: React.FC = () => {
 
   const handleIsolateObject = useCallback(async () => {
     if (!activeLayer) return;
-    const mc = ensureMaskCanvas(activeLayer.id, baseImage.width, baseImage.height);
+    const layerId = activeLayer.id;
+    const mc = ensureMaskCanvas(layerId, baseImage.width, baseImage.height);
+    // The segmenter (seconds: model download) writes its result into the canvas it is given. Run
+    // it on a copy and touch the document only if it is still the one we started on.
+    const work = copyMaskCanvas(mc);
+    const seq = openSeqRef.current;
+    const startProjectId = editorStore.getState().projectId;
     setAiRefining(true);
     setAiStatus(null);
     try {
-      pushMaskUndo(activeLayer.id);
-      await isolateObjectInPreselection(baseImage.source, mc);
+      await isolateObjectInPreselection(baseImage.source, work);
+      const st = editorStore.getState();
+      if (
+        openSeqRef.current !== seq ||
+        st.projectId !== startProjectId ||
+        !st.layers.some((l) => l.id === layerId) ||
+        maskCanvasesRef.current.get(layerId) !== mc
+      ) {
+        setAiStatus({ type: 'error', text: 'The document changed while isolating; the result was discarded.' });
+        return;
+      }
+      pushMaskUndo(layerId);
       const compId = makeMaskComponentId();
-      const ipc = ensureMaskItemCanvas(compId, baseImage.width, baseImage.height);
-      pasteMaskCanvas(ipc, mc);
+      const ipc = ensureMaskItemCanvas(compId, mc.width, mc.height);
+      pasteMaskCanvas(ipc, work);
       const nextStack: MaskComponent[] = [
         {
           id: compId,
@@ -1672,13 +1709,11 @@ export const App: React.FC = () => {
           opacity: 1,
         },
       ];
-      setActiveMaskItemId(compId);
+      if (editorStore.getState().activeLayerId === layerId) setActiveMaskItemId(compId);
       setLayers((prev) =>
-        prev.map((l) =>
-          l.id === activeLayer.id ? { ...l, maskEnabled: true, maskStack: nextStack } : l
-        )
+        prev.map((l) => (l.id === layerId ? { ...l, maskEnabled: true, maskStack: nextStack } : l))
       );
-      rebakeLayerMask(activeLayer.id, nextStack, true);
+      rebakeRef.current(layerId, nextStack); // latest closure: the active layer may have changed
       markDirty();
       setAiStatus({
         type: 'ok',
@@ -1690,15 +1725,7 @@ export const App: React.FC = () => {
     } finally {
       setAiRefining(false);
     }
-  }, [
-    activeLayer,
-    baseImage,
-    ensureMaskCanvas,
-    ensureMaskItemCanvas,
-    pushMaskUndo,
-    rebakeLayerMask,
-    markDirty,
-  ]);
+  }, [activeLayer, baseImage, ensureMaskCanvas, ensureMaskItemCanvas, pushMaskUndo, markDirty]);
 
   // Layer management (creates a clean, empty FX layer with no random effects)
   const handleAddLayer = useCallback(() => {
@@ -2259,7 +2286,8 @@ export const App: React.FC = () => {
 
     await saveProjectRecord(record); // throws on failure (e.g. QuotaExceededError)
     try {
-      localStorage.setItem(LAST_PROJECT_KEY, id);
+      // Only if this is still the open document (another project may have opened meanwhile).
+      if (editorStore.getState().projectId === id) localStorage.setItem(LAST_PROJECT_KEY, id);
     } catch {
       // ignore
     }
@@ -2287,8 +2315,12 @@ export const App: React.FC = () => {
     }
   };
 
-  /** Manual save (Save button, Ctrl+S): saves even with nothing dirty. Never rejects. */
+  /**
+   * Manual save (Save button, Ctrl+S): saves even with nothing dirty. Never rejects. Ignored
+   * while a project is loading (the document is about to be replaced).
+   */
   const handleSaveProject = useCallback(async () => {
+    if (loadingProjectsRef.current > 0) return;
     manualSaveRef.current = true;
     try {
       await autosaveRef.current?.saveNow();
@@ -2334,6 +2366,7 @@ export const App: React.FC = () => {
   };
 
   const handleCreateProjectFromAsset = useCallback((asset: ImageAsset) => {
+    openSeqRef.current++; // supersedes any open still loading
     resetProjectCanvases();
     const newProjId = `proj-${Date.now()}`;
     const firstLayerId = makeLayerId();
@@ -2373,15 +2406,28 @@ export const App: React.FC = () => {
 
   const handleCreateProjectFromFile = useCallback(
     async (file: File) => {
-      const asset = await loadFileAsImageAsset(file, 2200);
+      let asset: ImageAsset;
+      try {
+        asset = await loadFileAsImageAsset(file, 2200);
+      } catch (err) {
+        console.error('[projects] could not load image file', err);
+        showNotice('Could Not Load Image', `"${file.name}" could not be read as an image.`);
+        return;
+      }
       handleCreateProjectFromAsset(asset);
     },
-    [handleCreateProjectFromAsset]
+    [handleCreateProjectFromAsset, showNotice]
   );
 
-  /** Opens a full record (from IndexedDB or an imported JSON). Image refs may be Blobs or data URLs. */
-  const openProjectRecord = useCallback(async (record: SavedProjectRecord) => {
-    resetProjectCanvases();
+  /**
+   * Opens a full record (from IndexedDB or an imported JSON). Image refs may be Blobs or data URLs.
+   * Everything is decoded into local canvases first; the current document is replaced only after
+   * every await succeeded and only if `seq` is still the latest open (openSeqRef). Returns false
+   * when superseded. Throws on failure, leaving the current document untouched.
+   */
+  const openProjectRecord = useCallback(async (record: SavedProjectRecord, seq: number): Promise<boolean> => {
+    const createdUrls: string[] = []; // object URLs made here; revoked unless the open commits
+    let committed = false;
     loadingProjectsRef.current++;
     try {
       const baseImgEl = await loadImageRef(record.baseImageDataUrl);
@@ -2397,46 +2443,58 @@ export const App: React.FC = () => {
       const loadedAssets: Record<string, ImageAsset> = {};
       for (const [assetId, info] of Object.entries(record.assets || {})) {
         const imgEl = await loadImageRef(info.dataUrl);
+        let thumbnailUrl: string;
+        if (typeof info.dataUrl === 'string') {
+          thumbnailUrl = info.dataUrl;
+        } else {
+          // A Blob gets its own object URL (loadImageRef revokes its temporary one); it is revoked
+          // by releaseCurrentAssetUrls on the next project switch.
+          thumbnailUrl = URL.createObjectURL(info.dataUrl);
+          createdUrls.push(thumbnailUrl);
+        }
         loadedAssets[assetId] = {
           id: assetId,
           name: info.name,
           width: info.width,
           height: info.height,
           source: imgEl,
-          // A Blob gets its own object URL (loadImageRef revokes its temporary one); it is revoked
-          // by releaseCurrentAssetUrls on the next project switch.
-          thumbnailUrl: typeof info.dataUrl === 'string' ? info.dataUrl : URL.createObjectURL(info.dataUrl),
+          thumbnailUrl,
         };
       }
 
+      const masks = new Map<string, HTMLCanvasElement>();
+      const maskItems = new Map<string, HTMLCanvasElement>();
+      const paints = new Map<string, HTMLCanvasElement>();
       const migratedLayers: EffectLayer[] = [];
       for (const layer of record.layers) {
         const mc = createMaskCanvas(record.width, record.height, false);
-        if (record.masks[layer.id]) {
-          const mImg = await loadImageRef(record.masks[layer.id]);
+        const maskRef = record.masks?.[layer.id];
+        if (maskRef) {
+          const mImg = await loadImageRef(maskRef);
           mc.getContext('2d')!.drawImage(mImg, 0, 0, record.width, record.height);
         }
-        maskCanvasesRef.current.set(layer.id, mc);
+        masks.set(layer.id, mc);
 
         let maskStack = layer.maskStack ? cloneMaskStack(layer.maskStack) : undefined;
         if (maskStack) {
           for (const item of maskStack) {
             if (item.kind === 'paint') {
               const ipc = createMaskCanvas(record.width, record.height, false);
-              if (record.maskItemPaints?.[item.id]) {
-                const pImg = await loadImageRef(record.maskItemPaints[item.id]);
+              const itemRef = record.maskItemPaints?.[item.id];
+              if (itemRef) {
+                const pImg = await loadImageRef(itemRef);
                 ipc.getContext('2d')!.drawImage(pImg, 0, 0, record.width, record.height);
               }
-              maskItemCanvasesRef.current.set(item.id, ipc);
+              maskItems.set(item.id, ipc);
             }
           }
           if (maskStack.length > 0) {
-            compositeMaskStack(mc, maskStack, maskItemCanvasesRef.current, baseImgEl);
+            compositeMaskStack(mc, maskStack, maskItems, baseImgEl);
           }
-        } else if (record.masks[layer.id] && !isMaskCanvasEmpty(mc)) {
+        } else if (maskRef && !isMaskCanvasEmpty(mc)) {
           const compId = makeMaskComponentId();
           const ipc = copyMaskCanvas(mc);
-          maskItemCanvasesRef.current.set(compId, ipc);
+          maskItems.set(compId, ipc);
           maskStack = [
             {
               id: compId,
@@ -2455,11 +2513,12 @@ export const App: React.FC = () => {
 
         if (layer.kind === 'paint') {
           const pc = createPaintCanvas(record.width, record.height);
-          if (record.paints?.[layer.id]) {
-            const pImg = await loadImageRef(record.paints[layer.id]);
+          const paintRef = record.paints?.[layer.id];
+          if (paintRef) {
+            const pImg = await loadImageRef(paintRef);
             pc.getContext('2d')!.drawImage(pImg, 0, 0, record.width, record.height);
           }
-          paintCanvasesRef.current.set(layer.id, pc);
+          paints.set(layer.id, pc);
         }
 
         migratedLayers.push({
@@ -2470,7 +2529,18 @@ export const App: React.FC = () => {
         });
       }
 
-      // Seed the encode cache with the stored base / asset Blobs so the next save re-uses them.
+      // A later open (or a new project) started meanwhile: drop this one.
+      if (seq !== openSeqRef.current) return false;
+
+      // Commit (synchronous from here on). Copy into the existing Maps: the history handlers
+      // hold these Map objects by identity.
+      resetProjectCanvases();
+      masks.forEach((c, id) => maskCanvasesRef.current.set(id, c));
+      maskItems.forEach((c, id) => maskItemCanvasesRef.current.set(id, c));
+      paints.forEach((c, id) => paintCanvasesRef.current.set(id, c));
+
+      // Seed the (just cleared) encode cache with the stored base / asset Blobs so the next save
+      // re-uses them.
       const cache = encodeCacheRef.current;
       const base = record.baseImageDataUrl;
       if (base instanceof Blob) void cache.get(`base:${loadedBase.id}`, 0, () => Promise.resolve(base));
@@ -2496,7 +2566,10 @@ export const App: React.FC = () => {
       setActiveMaskItemId(topLayer?.maskStack?.[topLayer.maskStack.length - 1]?.id ?? null);
       setProjectLoadNonce((n) => n + 1);
       setViewMode('editor');
+      committed = true;
+      return true;
     } finally {
+      if (!committed) createdUrls.forEach((u) => URL.revokeObjectURL(u));
       loadingProjectsRef.current--;
     }
   }, []);
@@ -2504,15 +2577,34 @@ export const App: React.FC = () => {
   /** Dashboard "Open" and auto-restore: the dashboard holds only metadata, so fetch the record. */
   const handleOpenSavedProject = useCallback(
     async (id: string) => {
-      const record = await getProject(id);
-      if (!record) {
-        setSavedProjects(await listProjectMeta());
-        return;
+      const seq = ++openSeqRef.current; // taken at the click, before any await
+      loadingProjectsRef.current++;
+      try {
+        const record = await getProject(id);
+        if (seq !== openSeqRef.current) return;
+        if (!record) {
+          setSavedProjects(await listProjectMeta());
+          showNotice('Project Not Found', 'This project no longer exists in browser storage.');
+          return;
+        }
+        await openProjectRecord(record, seq);
+      } catch (err) {
+        console.error('[projects] could not open project', err);
+        if (seq === openSeqRef.current) {
+          showNotice(
+            'Could Not Open Project',
+            'The project could not be opened (its saved data may be damaged or unreadable). Your current project was left unchanged.'
+          );
+        }
+      } finally {
+        loadingProjectsRef.current--;
       }
-      await openProjectRecord(record);
     },
-    [openProjectRecord]
+    [openProjectRecord, showNotice]
   );
+
+  // Surface a blocked IndexedDB upgrade (another tab holds the old version open).
+  useEffect(() => subscribeDbBlocked(setStorageBlocked), []);
 
   // Load the project list & auto-restore the last active project on mount
   useEffect(() => {
@@ -2539,7 +2631,13 @@ export const App: React.FC = () => {
         confirmLabel: 'Delete Project',
         onConfirm: async () => {
           setConfirmDialog(null);
-          await deleteProjectRecord(id);
+          try {
+            await deleteProjectRecord(id);
+          } catch (err) {
+            console.error('[projects] could not delete project', err);
+            showNotice('Could Not Delete Project', 'The project could not be deleted from browser storage.');
+            return;
+          }
           try {
             if (localStorage.getItem(LAST_PROJECT_KEY) === id) {
               localStorage.removeItem(LAST_PROJECT_KEY);
@@ -2547,34 +2645,65 @@ export const App: React.FC = () => {
           } catch {
             // ignore
           }
-          const updated = await listProjectMeta();
-          setSavedProjects(updated);
+          try {
+            setSavedProjects(await listProjectMeta());
+          } catch (err) {
+            console.error('[projects] could not refresh the project list', err);
+          }
         },
       });
     },
-    [savedProjects]
+    [savedProjects, showNotice]
   );
 
   /** Portable JSON: every stored Blob becomes a data URL. */
-  const handleExportProjectJson = useCallback(async (id: string) => {
-    const stored = await getProject(id);
-    if (!stored) return;
-    const record = await toPortableRecord(stored);
-    const blob = new Blob([JSON.stringify(record, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(record.name || 'chromalab-project').replace(/[^a-z0-9_-]/gi, '_')}.chromalab.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, []);
+  const handleExportProjectJson = useCallback(
+    async (id: string) => {
+      try {
+        const stored = await getProject(id);
+        if (!stored) {
+          showNotice('Project Not Found', 'This project no longer exists in browser storage.');
+          return;
+        }
+        const record = await toPortableRecord(stored);
+        const blob = new Blob([JSON.stringify(record, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${(record.name || 'chromalab-project').replace(/[^a-z0-9_-]/gi, '_')}.chromalab.json`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (err) {
+        console.error('[projects] could not export project JSON', err);
+        showNotice('Export Failed', 'The project could not be exported as JSON.');
+      }
+    },
+    [showNotice]
+  );
 
   const handleImportProjectJson = useCallback(
     async (file: File) => {
+      const seq = ++openSeqRef.current; // taken before any await
+      loadingProjectsRef.current++;
+      let savedId: string | null = null;
       try {
-        const text = await file.text();
-        const parsed = JSON.parse(text) as SavedProjectRecord;
-        if (!parsed || !parsed.baseImageDataUrl || !Array.isArray(parsed.layers)) return;
+        let parsed: SavedProjectRecord | null = null;
+        try {
+          parsed = JSON.parse(await file.text()) as SavedProjectRecord;
+        } catch (err) {
+          console.error('[projects] import: not valid JSON', err);
+        }
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          !parsed.baseImageDataUrl ||
+          !Array.isArray(parsed.layers)
+        ) {
+          if (seq === openSeqRef.current) {
+            showNotice('Import Failed', `"${file.name}" is not a valid CHROMA//LAB project file.`);
+          }
+          return;
+        }
         // Data-URL strings are valid ImageRefs: stored as-is; the next save converts them to Blobs.
         const imported: SavedProjectRecord = {
           ...parsed,
@@ -2582,14 +2711,31 @@ export const App: React.FC = () => {
           updatedAt: Date.now(),
         };
         await saveProjectRecord(imported);
-        const updatedList = await listProjectMeta();
-        setSavedProjects(updatedList);
-        await openProjectRecord(imported);
+        savedId = imported.id;
+        setSavedProjects(await listProjectMeta());
+        await openProjectRecord(imported, seq);
       } catch (err) {
         console.error('[projects] could not import project JSON', err);
+        // Don't leave a record behind that fails to open every time.
+        if (savedId) {
+          try {
+            await deleteProjectRecord(savedId);
+            setSavedProjects(await listProjectMeta());
+          } catch (cleanupErr) {
+            console.error('[projects] could not remove the failed import', cleanupErr);
+          }
+        }
+        if (seq === openSeqRef.current) {
+          showNotice(
+            'Import Failed',
+            `The project in "${file.name}" could not be opened (its image data may be damaged or incomplete). Nothing was imported; your current project was left unchanged.`
+          );
+        }
+      } finally {
+        loadingProjectsRef.current--;
       }
     },
-    [openProjectRecord]
+    [openProjectRecord, showNotice]
   );
 
   // Full-resolution PNG export
@@ -2755,14 +2901,25 @@ export const App: React.FC = () => {
       message={confirmDialog?.message ?? ''}
       confirmLabel={confirmDialog?.confirmLabel}
       cancelLabel={confirmDialog?.cancelLabel}
+      defaultFocus={confirmDialog?.defaultFocus}
+      variant={confirmDialog?.variant}
       onConfirm={() => confirmDialog?.onConfirm()}
       onCancel={() => setConfirmDialog(null)}
     />
   );
 
+  const storageBannerEl = storageBlocked ? (
+    <div className="storage-banner" role="alert">
+      <AlertTriangle size={13} />
+      Close other CHROMA//LAB tabs to finish updating storage. Saving and the project list are paused
+      until then.
+    </div>
+  ) : null;
+
   if (viewMode === 'dashboard') {
     return (
       <div className="app-shell">
+        {storageBannerEl}
         <ProjectsDashboard
           projects={savedProjects}
           activeProjectId={projectId}
@@ -2782,6 +2939,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
+      {storageBannerEl}
       {/* Hidden input for + Add Image (PNG / SVG / Photo) in Layers */}
       <input
         ref={imageLayerUploadInputRef}
@@ -2813,7 +2971,8 @@ export const App: React.FC = () => {
             className="btn"
             onClick={async () => {
               const autosave = autosaveRef.current;
-              if (autosave?.hasUnsaved()) {
+              // No save while a project is loading (same guard as handleSaveProject).
+              if (autosave?.hasUnsaved() && loadingProjectsRef.current === 0) {
                 await autosave.saveNow();
                 if (autosave.hasUnsaved()) {
                   // The save failed (e.g. storage quota). Let the user choose: the dashboard is where
@@ -2825,6 +2984,7 @@ export const App: React.FC = () => {
                       'Your project could not be saved (browser storage may be full). If you leave the editor, the changes since your last save will be lost when you open another project. You can stay and try saving again.',
                     confirmLabel: 'Leave without saving',
                     cancelLabel: 'Stay',
+                    defaultFocus: 'cancel', // Enter/Space must not discard edits
                     onConfirm: () => {
                       setConfirmDialog(null);
                       setViewMode('dashboard');
@@ -2861,7 +3021,9 @@ export const App: React.FC = () => {
             }`}
             onClick={handleSaveProject}
             title={
-              saveFeedback === 'error'
+              storageBlocked
+                ? 'Saving is paused: close other CHROMA//LAB tabs to finish updating storage.'
+                : saveFeedback === 'error'
                 ? 'The last save failed (for example, browser storage is full). Your edits are not saved yet. Click to retry (Ctrl+S).'
                 : 'Save project to Projects Dashboard (Ctrl+S)'
             }

@@ -17,6 +17,33 @@ export function toMeta(r: SavedProjectRecord): ProjectMeta {
   };
 }
 
+// "Blocked" signal: true while opening the database waits for another tab to close an
+// older-version connection (the v1 -> v2 upgrade). Until then every list/get/save hangs.
+let dbBlocked = false;
+const blockedListeners = new Set<(blocked: boolean) => void>();
+
+function setDbBlocked(next: boolean): void {
+  if (dbBlocked === next) return;
+  dbBlocked = next;
+  for (const cb of [...blockedListeners]) cb(next);
+}
+
+export function isDbBlocked(): boolean {
+  return dbBlocked;
+}
+
+/**
+ * Subscribes to the blocked signal. `cb` is called immediately with the current value, then on
+ * every change. Returns the unsubscribe function.
+ */
+export function subscribeDbBlocked(cb: (blocked: boolean) => void): () => void {
+  blockedListeners.add(cb);
+  cb(dbBlocked);
+  return () => {
+    blockedListeners.delete(cb);
+  };
+}
+
 // One cached connection (as a promise, so concurrent callers share one open request).
 let dbPromise: Promise<IDBDatabase> | null = null;
 let openedDb: IDBDatabase | null = null;
@@ -57,8 +84,10 @@ export function openDb(): Promise<IDBDatabase> {
       console.warn(
         `[projectStore] Opening ${DB_NAME} v${DB_VERSION} is blocked by another open tab; close other CHROMA//LAB tabs.`
       );
+      setDbBlocked(true);
     };
     req.onsuccess = () => {
+      setDbBlocked(false);
       const db = req.result;
       openedDb = db;
       db.onversionchange = () => {
@@ -68,7 +97,10 @@ export function openDb(): Promise<IDBDatabase> {
       db.onclose = () => forgetConnection(db);
       resolve(db);
     };
-    req.onerror = () => reject(req.error);
+    req.onerror = () => {
+      setDbBlocked(false);
+      reject(req.error);
+    };
   });
   dbPromise = p;
   p.catch(() => {
@@ -82,6 +114,7 @@ export function resetDbConnectionForTests(): void {
   if (openedDb) openedDb.close();
   openedDb = null;
   dbPromise = null;
+  dbBlocked = false;
 }
 
 /** Resolves when the transaction commits; rejects on error or abort (e.g. QuotaExceededError). */

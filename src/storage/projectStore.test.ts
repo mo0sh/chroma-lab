@@ -9,6 +9,7 @@ import {
   openDb,
   resetDbConnectionForTests,
   saveProjectRecord,
+  subscribeDbBlocked,
   toMeta,
   toPortableRecord,
 } from './projectStore';
@@ -142,6 +143,38 @@ describe('projectStore (IndexedDB v2)', () => {
     const p = await toPortableRecord(makeRecord('big', 1, { masks: { l1: new Blob([big], { type: 'image/png' }) } }));
     const b64 = (p.masks['l1'] as string).slice('data:image/png;base64,'.length);
     expect(fromB64(b64)).toEqual(big);
+  });
+
+  it('signals blocked while another tab holds a v1 connection open, and clears it once open', async () => {
+    await seedV1([recordOld]);
+    // Another tab running the v1 code: an open v1 connection that ignores versionchange.
+    const v1 = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const seen: boolean[] = [];
+    const unsubscribe = subscribeDbBlocked((b) => seen.push(b));
+    try {
+      expect(seen).toEqual([false]); // called immediately with the current value
+      let resolveBlocked!: () => void;
+      const blocked = new Promise<void>((r) => (resolveBlocked = r));
+      const unsubscribeWait = subscribeDbBlocked((b) => b && resolveBlocked());
+      const opening = openDb();
+      await Promise.race([
+        blocked,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('blocked never fired')), 2000)),
+      ]);
+      unsubscribeWait();
+      expect(seen).toEqual([false, true]);
+      v1.close();
+      await opening;
+      expect(seen).toEqual([false, true, false]);
+      expect((await listProjectMeta()).map((m) => m.id)).toEqual([recordOld.id]);
+    } finally {
+      unsubscribe();
+      v1.close();
+    }
   });
 
   it('reuses one connection across calls', async () => {
