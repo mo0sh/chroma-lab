@@ -88,6 +88,39 @@ describe('createHistory', () => {
     expect(h.canUndo()).toBe(true);
   });
 
+  it('pushCoalesced after an undo records the edit and clears redo', () => {
+    h.pushCoalesced('val', 'a', 650); // t=0, captures 1
+    state.set('a', 2);
+    nowMs = 100;
+    h.push('val', 'a'); // captures 2
+    state.set('a', 3);
+    h.undo(); // a back to 2; the oldest entry (t=0) is now the newest undo entry
+    expect(state.get('a')).toBe(2);
+    nowMs = 200;
+    h.pushCoalesced('val', 'a', 650); // inside the window of the t=0 entry: must still push
+    state.set('a', 5);
+    expect(h.canRedo()).toBe(false);
+    h.undo();
+    expect(state.get('a')).toBe(2);
+    h.undo();
+    expect(state.get('a')).toBe(1);
+  });
+
+  it('pushCoalesced after a redo records the edit', () => {
+    h.push('val', 'a'); // t=0, captures 1
+    state.set('a', 2);
+    h.undo();
+    h.redo(); // a = 2; the newest undo entry is the swap capture of 1
+    expect(state.get('a')).toBe(2);
+    nowMs = 100;
+    h.pushCoalesced('val', 'a', 650); // must push (captures 2), not coalesce into the swap capture
+    state.set('a', 3);
+    h.undo();
+    expect(state.get('a')).toBe(2);
+    h.undo();
+    expect(state.get('a')).toBe(1);
+  });
+
   it('pushCoalesced pushes when kind or target differs', () => {
     h.pushCoalesced('val', 'a', 650);
     h.pushCoalesced('val', 'b', 650);

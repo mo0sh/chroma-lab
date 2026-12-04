@@ -52,9 +52,11 @@ export function createHistory(opts: HistoryOptions): History {
     onChange?.({ canUndo: undoStack.length > 0, canRedo: redoStack.length > 0, pushed });
   };
 
-  const capture = (kind: string, target: string): Entry | null => {
+  // `at` is the coalescing timestamp. Entries captured by an undo/redo swap get -Infinity so a
+  // later pushCoalesced never merges a real edit into them.
+  const capture = (kind: string, target: string, at: number = now()): Entry | null => {
     const snapshot = handlers[kind]?.capture(target) ?? null;
-    return snapshot ? { kind, target, snapshot, at: now() } : null;
+    return snapshot ? { kind, target, snapshot, at } : null;
   };
 
   /** Re-measures entries whose handler has `measure`, then recomputes the running total. */
@@ -96,7 +98,7 @@ export function createHistory(opts: HistoryOptions): History {
     while (from.length > 0) {
       const entry = from.pop()!;
       bytes -= entry.snapshot.bytes;
-      const current = capture(entry.kind, entry.target);
+      const current = capture(entry.kind, entry.target, -Infinity);
       if (!current) {
         discarded = true;
         continue;
@@ -121,8 +123,15 @@ export function createHistory(opts: HistoryOptions): History {
   return {
     push,
     pushCoalesced(kind, target, windowMs) {
+      // Only coalesce into a live burst: never while redo is possible (the edit must clear it).
       const newest = undoStack[undoStack.length - 1];
-      if (newest && newest.kind === kind && newest.target === target && now() - newest.at < windowMs) {
+      if (
+        redoStack.length === 0 &&
+        newest &&
+        newest.kind === kind &&
+        newest.target === target &&
+        now() - newest.at < windowMs
+      ) {
         return;
       }
       push(kind, target);
