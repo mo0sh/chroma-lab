@@ -2789,6 +2789,8 @@ export const App: React.FC = () => {
       ) {
         return;
       }
+      // A modal owns the keyboard (Enter/Space activate its focused button; it handles Escape).
+      if (confirmDialog) return;
       if (e.code === 'Space') {
         e.preventDefault();
         setSpaceHeld(true);
@@ -2884,6 +2886,7 @@ export const App: React.FC = () => {
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [
+    confirmDialog,
     viewMode,
     tool,
     eyedropperTarget,
