@@ -1206,6 +1206,31 @@ select.select-input option {
 }
 
 /* Confirmation Modal */
+/* Blocked IndexedDB upgrade notice (another tab holds the old database version open). */
+.storage-banner {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(640px, calc(100vw - 32px));
+  padding: 8px 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-magenta);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.storage-banner svg {
+  flex-shrink: 0;
+  color: var(--accent-magenta);
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;

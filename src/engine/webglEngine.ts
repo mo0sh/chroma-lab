@@ -714,6 +714,24 @@ function createProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string)
   return prog;
 }
 
+export interface CompositeOptions {
+  baseImageId: string;
+  baseTone: BaseToneParams;
+  layers: EffectLayer[];
+}
+
+export interface PresentOptions {
+  baseImageId: string; // compare view shows the base texture
+  activeLayer: EffectLayer | undefined;
+  showMaskOverlay: boolean;
+  showMaskOutline: boolean;
+  compareEnabled: boolean;
+  splitX: number;
+  zoom: number;
+  time: number; // seconds, drives marching ants
+  forExport: boolean; // suppresses compare/overlay/outline
+}
+
 export class ChromaWebGLEngine {
   private gl: WebGL2RenderingContext;
   private baseProg: WebGLProgram;
@@ -730,9 +748,19 @@ export class ChromaWebGLEngine {
   private maskTextures = new Map<string, WebGLTexture>();
   private fallbackWhiteTex: WebGLTexture;
 
+  private uniformCache = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
+  /**
+   * Called after every uploadImage / uploadMask, so the owner can track which canvases changed
+   * (the save pipeline bumps its encode-cache keys here).
+   */
+  public onUpload: ((kind: 'image' | 'mask', id: string) => void) | null = null;
+  /** Which of `fbos` holds the latest composite. */
+  private resultIdx: 0 | 1 = 0;
+  private composited = false;
+
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', {
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
       antialias: false,
       premultipliedAlpha: false,
     });
@@ -799,6 +827,8 @@ export class ChromaWebGLEngine {
     if (this.width === w && this.height === h) return;
     this.width = w;
     this.height = h;
+    // Reallocating the FBO textures discards the stored composite.
+    this.composited = false;
     const gl = this.gl;
     gl.canvas.width = w;
     gl.canvas.height = h;
@@ -839,6 +869,12 @@ export class ChromaWebGLEngine {
     }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    this.onUpload?.('image', id);
+  }
+
+  /** True if an image texture (base image, asset or paint layer) is uploaded under `id`. */
+  public hasImage(id: string): boolean {
+    return this.imageTextures.has(id);
   }
 
   public deleteImage(id: string): void {
@@ -865,6 +901,7 @@ export class ChromaWebGLEngine {
     }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskCanvas);
+    this.onUpload?.('mask', layerId);
   }
 
   public deleteMask(layerId: string): void {
@@ -875,21 +912,29 @@ export class ChromaWebGLEngine {
     }
   }
 
-  public render(options: {
-    baseImageId: string;
-    baseTone: BaseToneParams;
-    layers: EffectLayer[];
-    activeLayerId: string | null;
-    showMaskOverlay: boolean;
-    showMaskOutline: boolean;
-    compareEnabled: boolean;
-    splitX: number;
-    zoom?: number;
-    time?: number;
-    forExport?: boolean;
-  }): void {
+  /** Cached uniform lookup; locations are stable for a linked program. */
+  private uloc(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let byName = this.uniformCache.get(prog);
+    if (!byName) {
+      byName = new Map();
+      this.uniformCache.set(prog, byName);
+    }
+    let loc = byName.get(name);
+    if (loc === undefined) {
+      loc = this.gl.getUniformLocation(prog, name);
+      byName.set(name, loc);
+    }
+    return loc;
+  }
+
+  public hasComposite(): boolean {
+    return this.composited;
+  }
+
+  /** Base pass + layer passes into an FBO; remembers which FBO holds the result. */
+  public composite(o: CompositeOptions): void {
     const gl = this.gl;
-    const baseEntry = this.imageTextures.get(options.baseImageId);
+    const baseEntry = this.imageTextures.get(o.baseImageId);
     if (!baseEntry) return;
 
     gl.bindVertexArray(this.vao);
@@ -898,16 +943,16 @@ export class ChromaWebGLEngine {
     // Pass 0: Base Image with Base Tone & Vibrance
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos[0]);
     gl.useProgram(this.baseProg);
-    const bloc = (name: string) => gl.getUniformLocation(this.baseProg, name);
+    const bloc = (name: string) => this.uloc(this.baseProg, name);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, baseEntry.tex);
     gl.uniform1i(bloc('u_tex'), 0);
-    gl.uniform1f(bloc('u_exposure'), options.baseTone.exposure);
-    gl.uniform1f(bloc('u_contrast'), options.baseTone.contrast);
-    gl.uniform1f(bloc('u_vibrance'), options.baseTone.vibrance);
-    gl.uniform1f(bloc('u_saturation'), options.baseTone.saturation);
-    gl.uniform1f(bloc('u_hueShift'), options.baseTone.hueShift);
-    gl.uniform1f(bloc('u_warmth'), options.baseTone.warmth);
+    gl.uniform1f(bloc('u_exposure'), o.baseTone.exposure);
+    gl.uniform1f(bloc('u_contrast'), o.baseTone.contrast);
+    gl.uniform1f(bloc('u_vibrance'), o.baseTone.vibrance);
+    gl.uniform1f(bloc('u_saturation'), o.baseTone.saturation);
+    gl.uniform1f(bloc('u_hueShift'), o.baseTone.hueShift);
+    gl.uniform1f(bloc('u_warmth'), o.baseTone.warmth);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     let readIdx = 0;
@@ -915,14 +960,14 @@ export class ChromaWebGLEngine {
 
     // Pass 1..N: Apply each visible layer bottom-to-top
     gl.useProgram(this.layerProg);
-    const loc = (name: string) => gl.getUniformLocation(this.layerProg, name);
+    const loc = (name: string) => this.uloc(this.layerProg, name);
 
     gl.uniform2f(loc('u_resolution'), this.width, this.height);
     gl.uniform1i(loc('u_accumTex'), 0);
     gl.uniform1i(loc('u_sourceTex'), 1);
     gl.uniform1i(loc('u_maskTex'), 2);
 
-    for (const layer of options.layers) {
+    for (const layer of o.layers) {
       if (!layer.visible || layer.opacity <= 0.001) continue;
 
       const ownEntry = layer.sourceImageId ? this.imageTextures.get(layer.sourceImageId) : undefined;
@@ -1016,20 +1061,31 @@ export class ChromaWebGLEngine {
       writeIdx = tmp;
     }
 
-    // Final Pass: Render to screen canvas
+    this.resultIdx = readIdx as 0 | 1;
+    this.composited = true;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  /** Display pass only: samples the stored composite. No-op before the first composite. */
+  public present(o: PresentOptions): void {
+    if (!this.composited) return;
+    const gl = this.gl;
+    const baseEntry = this.imageTextures.get(o.baseImageId);
+    if (!baseEntry) return;
+
+    gl.bindVertexArray(this.vao);
+    gl.viewport(0, 0, this.width, this.height);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.useProgram(this.displayProg);
-    const dloc = (name: string) => gl.getUniformLocation(this.displayProg, name);
+    const dloc = (name: string) => this.uloc(this.displayProg, name);
 
-    const activeLayer = options.activeLayerId
-      ? options.layers.find((l) => l.id === options.activeLayerId)
-      : undefined;
+    const activeLayer = o.activeLayer;
     const activeMaskTex =
       (activeLayer && this.maskTextures.get(activeLayer.id)) || this.fallbackWhiteTex;
-    const hasActiveMask = Boolean(!options.forExport && activeLayer && activeLayer.maskEnabled);
+    const hasActiveMask = Boolean(!o.forExport && activeLayer && activeLayer.maskEnabled);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboTexs[readIdx]);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboTexs[this.resultIdx]);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, baseEntry.tex);
     gl.activeTexture(gl.TEXTURE2);
@@ -1039,18 +1095,19 @@ export class ChromaWebGLEngine {
     gl.uniform1i(dloc('u_baseTex'), 1);
     gl.uniform1i(dloc('u_activeMaskTex'), 2);
     gl.uniform2f(dloc('u_resolution'), this.width, this.height);
-    gl.uniform1f(dloc('u_zoom'), options.zoom ?? 1.0);
-    gl.uniform1f(dloc('u_time'), options.time ?? 0.0);
-    gl.uniform1f(dloc('u_splitX'), options.splitX);
-    gl.uniform1i(dloc('u_compareEnabled'), !options.forExport && options.compareEnabled ? 1 : 0);
-    gl.uniform1i(dloc('u_showMaskOverlay'), hasActiveMask && options.showMaskOverlay ? 1 : 0);
-    gl.uniform1i(dloc('u_showMaskOutline'), hasActiveMask && options.showMaskOutline ? 1 : 0);
+    gl.uniform1f(dloc('u_zoom'), o.zoom);
+    gl.uniform1f(dloc('u_time'), o.time);
+    gl.uniform1f(dloc('u_splitX'), o.splitX);
+    gl.uniform1i(dloc('u_compareEnabled'), !o.forExport && o.compareEnabled ? 1 : 0);
+    gl.uniform1i(dloc('u_showMaskOverlay'), hasActiveMask && o.showMaskOverlay ? 1 : 0);
+    gl.uniform1i(dloc('u_showMaskOutline'), hasActiveMask && o.showMaskOutline ? 1 : 0);
     gl.uniform1i(dloc('u_activeMaskInvert'), activeLayer?.invertMask ? 1 : 0);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  public sampleRenderedColor(x: number, y: number): {
+  /** Reads the composited (pre-display) result; canvas-pixel coords, y down. */
+  public sampleCompositeColor(x: number, y: number): {
     r: number;
     g: number;
     b: number;
@@ -1060,8 +1117,9 @@ export class ChromaWebGLEngine {
     const px = Math.max(0, Math.min(this.width - 1, Math.round(x)));
     const py = Math.max(0, Math.min(this.height - 1, this.height - 1 - Math.round(y)));
     const buf = new Uint8Array(4);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos[this.resultIdx]);
     gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     const r = buf[0];
     const g = buf[1];
     const b = buf[2];

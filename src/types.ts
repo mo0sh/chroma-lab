@@ -239,24 +239,44 @@ export interface Preset {
   isCustom?: boolean;
 }
 
+/**
+ * Stored image data: a PNG Blob (DB v2 saves) or a data URL string (pre-v2 records and
+ * portable JSON files). Readers must accept both.
+ */
+export type ImageRef = string | Blob;
+
+/** Field names are unchanged since v1 for back-compat, even where they now hold Blobs. */
 export interface SavedProjectRecord {
   id: string;
   name: string;
   updatedAt: number;
   width: number;
   height: number;
+  /** Small JPEG data URL (always a string, so the dashboard can show it directly). */
   thumbnailDataUrl: string;
-  baseImageDataUrl: string;
+  baseImageDataUrl: ImageRef;
   baseTone: BaseToneParams;
   layers: EffectLayer[];
-  /** layerId -> PNG dataUrl of mask canvas */
-  masks: Record<string, string>;
-  /** maskComponentId -> PNG dataUrl of paint mask component */
-  maskItemPaints?: Record<string, string>;
-  /** layerId -> PNG dataUrl of paint canvas (for kind === 'paint') */
-  paints: Record<string, string>;
+  /** layerId -> PNG of mask canvas */
+  masks: Record<string, ImageRef>;
+  /** maskComponentId -> PNG of paint mask component */
+  maskItemPaints?: Record<string, ImageRef>;
+  /** layerId -> PNG of paint canvas (for kind === 'paint') */
+  paints: Record<string, ImageRef>;
   /** assetId -> { name, width, height, dataUrl } for uploaded PNG/SVG layer images */
-  assets: Record<string, { name: string; width: number; height: number; dataUrl: string }>;
+  assets: Record<string, { name: string; width: number; height: number; dataUrl: ImageRef }>;
+}
+
+/** Dashboard listing entry, kept in its own store so listing never reads full records. */
+export interface ProjectMeta {
+  id: string;
+  name: string;
+  updatedAt: number;
+  width: number;
+  height: number;
+  thumbnailDataUrl: string;
+  /** Layer count for the dashboard card. Optional so a meta entry without it still reads. */
+  layerCount?: number;
 }
 
 export const DEFAULT_EFFECTS: EffectParams = {
